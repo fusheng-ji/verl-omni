@@ -152,8 +152,8 @@ class PickScoreNativeModel:
         if type(retain_weights_on_cpu) is not bool:
             raise TypeError("retain_weights_on_cpu must be a bool")
         target_device = torch.device(device) if device is not None else torch.device(get_device_name(), get_device_id())
-        if retain_weights_on_cpu and target_device.type != "cuda":
-            raise ValueError("retain_weights_on_cpu requires a CUDA device")
+        if retain_weights_on_cpu and target_device.type not in ("cuda", "xpu"):
+            raise ValueError("retain_weights_on_cpu requires a CUDA or Intel GPU device")
         self.supports_cpu_offload = retain_weights_on_cpu
         self._inferencer = _PickScoreInferencer(
             device=target_device,
@@ -312,7 +312,12 @@ class PickScoreNativeModel:
         finally:
             self._consumer_task = None
             if hasattr(self, "_inferencer"):
+                backend_tokenizer = getattr(self._inferencer.processor.tokenizer, "backend_tokenizer", None)
+                # CLIP's decode wrapper captures a native tokenizer that Python GC cannot traverse.
+                if backend_tokenizer is not None and "decode" in vars(backend_tokenizer):
+                    del backend_tokenizer.decode
                 del self._inferencer
+                del backend_tokenizer
             gc.collect()
             accelerator = getattr(torch, get_device_name(), None)
             empty_cache = getattr(accelerator, "empty_cache", None)

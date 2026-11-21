@@ -78,6 +78,10 @@ class MultiRewardModelManager:
                 self.models[name] = EngineManagedRewardModel(
                     name, model, base_config, engine_pools.get(name), fallback_model
                 )
+            elif model.placement.replica_groups:
+                from .native_fsdp import NativeFSDPManagedRewardModel
+
+                self.models[name] = NativeFSDPManagedRewardModel(name, model)
             else:
                 self.models[name] = NativeManagedRewardModel(name, model)
 
@@ -139,14 +143,16 @@ class MultiRewardModelManager:
         assignments: dict[str, tuple[int, ...]] = {}
         claimed_devices: dict[int, str] = {}
         for name, model in native_entries:
-            for device in model.placement.devices:
+            if model.placement.is_cpu:
+                continue
+            for device in model.placement.bundle_indices:
                 if device in claimed_devices:
                     raise ValueError(
                         f"Native reward model {name!r} placement.devices overlaps parent-pool index {device} "
                         f"already assigned to {claimed_devices[device]!r}"
                     )
                 claimed_devices[device] = name
-            assignments[name] = tuple(model.placement.devices)
+            assignments[name] = tuple(model.placement.bundle_indices)
         return assignments
 
     def _split_engine_resource_pool(self, engine_entries, base_config) -> dict[str, Any]:
@@ -155,6 +161,7 @@ class MultiRewardModelManager:
         return engine_pools
 
     def _split_model_resource_pools(self, engine_entries, native_entries, base_config):
+        native_entries = [(name, model) for name, model in native_entries if not model.placement.is_cpu]
         if not engine_entries and not native_entries:
             return {}, {}
         if self.resource_pool is None:
@@ -256,6 +263,7 @@ class NativeManagedRewardModel(ManagedRewardModel):
         if not isinstance(model, NativeRewardModelConfig):
             model = parse_reward_model_config(name, model)
         offload = model.resolved_offload
+        self.placement = model.placement
         executor_config = {"model": model.executor.model, "kwargs": model.executor.kwargs}
 
         super().__init__(
@@ -264,13 +272,11 @@ class NativeManagedRewardModel(ManagedRewardModel):
                 backend="native",
                 model_path=model.model_path,
                 executor_config=executor_config,
+                device_type=model.placement.resource,
             ),
             offload=offload,
         )
         self._workers = None
-        # Controller-side cache only. Ray actor restart recovery is not part of
-        # the current native lifecycle contract; a restarted worker must be
-        # rebound and woken by a future recovery implementation.
         self._resident = False
         self._closed = False
         self._lifecycle_lock = asyncio.Lock()
@@ -302,7 +308,7 @@ class NativeManagedRewardModel(ManagedRewardModel):
         async with self._lifecycle_lock:
             if self._closed:
                 raise RuntimeError(f"Native reward model {self.name!r} is closed")
-            if not self.offload and self._resident:
+            if not self.offload and self._resident and not self.placement.is_cpu:
                 return
             await self._run_worker_lifecycle("wake_up_reward_model")
             self._resident = True
