@@ -554,7 +554,7 @@ class RLKernelH3Engine(BaseEngine):
                     velocity, mean = step_digests
                     mismatches["velocity"] += count_mismatches(micro_batch[VELOCITY_DIGEST_FIELD][0, step], velocity)
                     mismatches["mean"] += count_mismatches(micro_batch[MEAN_DIGEST_FIELD][0, step], mean)
-                    compared += 2
+                    compared += 4  # two fields x two modalities, the unit count_mismatches counts in
                 if not forward_only and not return_model_output:
                     meta_info.pop("model_output", None)
                 for key, val in meta_info.items():
@@ -576,7 +576,7 @@ class RLKernelH3Engine(BaseEngine):
                         compared,
                     )
             else:
-                out["metrics"][tag + "digests_skipped"] = 2 * len(micro_batches) * num_timesteps
+                out["metrics"][tag + "digests_skipped"] = 4 * len(micro_batches) * num_timesteps
         return out
 
     # --- optimizer ----------------------------------------------------------------------------

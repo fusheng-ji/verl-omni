@@ -699,7 +699,7 @@ def test_infer_digests_match_rollout_and_count_mismatches(monkeypatch):
     metrics = engine.infer_batch(data)["metrics"]
     assert metrics[METRIC_PREFIX + "velocity_mismatch"] == 0
     assert metrics[METRIC_PREFIX + "mean_mismatch"] == 0
-    assert metrics[METRIC_PREFIX + "digests_compared"] == 2 * n * steps
+    assert metrics[METRIC_PREFIX + "digests_compared"] == 4 * n * steps
 
     data = _batch(n, wv=engine.actor.wv.detach(), wa=engine.actor.wa.detach(), seed=5)
     data[dg.VELOCITY_DIGEST_FIELD][1, 0, 2] += 1  # sample 1, step 0, audio
@@ -718,20 +718,20 @@ def test_train_digests_only_while_lora_is_the_exported_one(monkeypatch, tmp_path
     tag = METRIC_PREFIX + "train_"
 
     out = engine.forward_backward_batch(data, _loss_fn(), forward_only=False)  # nothing exported yet
-    assert out["metrics"][tag + "digests_skipped"] == 2 * 2 * len(SDE_STEPS)
+    assert out["metrics"][tag + "digests_skipped"] == 4 * 2 * len(SDE_STEPS)
     engine.optimizer_zero_grad()
 
     engine.rl_kernel_export_lora(str(tmp_path / "v0"))
     out = engine.forward_backward_batch(data, _loss_fn(), forward_only=False)
     assert out["metrics"][tag + "velocity_mismatch"] == 0
     assert out["metrics"][tag + "mean_mismatch"] == 0
-    assert out["metrics"][tag + "digests_compared"] == 2 * 2 * len(SDE_STEPS)
+    assert out["metrics"][tag + "digests_compared"] == 4 * 2 * len(SDE_STEPS)
     engine.optimizer_step()  # the LoRA changes: the next mini-batch no longer replays the rollout's policy
 
     engine.optimizer_zero_grad()
     out = engine.forward_backward_batch(data, _loss_fn(), forward_only=False)
     assert tag + "velocity_mismatch" not in out["metrics"]
-    assert out["metrics"][tag + "digests_skipped"] == 2 * 2 * len(SDE_STEPS)
+    assert out["metrics"][tag + "digests_skipped"] == 4 * 2 * len(SDE_STEPS)
     # the old-log-prob pass always compares (it is the R/R gate)
     assert METRIC_PREFIX + "velocity_mismatch" in engine.infer_batch(data)["metrics"]
 
