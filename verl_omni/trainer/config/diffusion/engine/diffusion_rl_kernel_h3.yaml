@@ -1,0 +1,45 @@
+# [rl-kernel/h3 fork] RL-Kernel H3 grid engine config (verl_omni/integrations/rl_kernel/engine/config.py).
+# Target class for this configuration
+_target_: verl_omni.integrations.rl_kernel.engine.config.RLKernelH3EngineConfig
+
+# The backend strategy registered in EngineRegistry.
+strategy: rl_kernel_h3
+
+# Offload is not supported by the grid engine.
+param_offload: false
+
+# Offload is not supported by the grid engine.
+optimizer_offload: false
+
+# Tensor-parallel size of the grid; equals the rollout replica's TP size.
+tp: 4
+
+# Context-parallel size of the grid; one rollout replica per CP rank.
+cp: 2
+
+# How CP ranks split attention: ring or ulysses.
+cp_mode: ring
+
+# Shard residual-stream rows over the TP group; needs each CP rank's rows divisible by tp.
+sequence_parallel: false
+
+# Strict boundary modules (Hopper only); false runs them on Diffusers' code (B200).
+strict_boundaries: false
+
+# LoRA on the 2 token-refiner blocks too (the recipe's targets).
+refiner_lora: true
+
+# Seed of RL-Kernel's own LoRA A draw (B = 0); not peft's RNG stream.
+lora_seed: 0
+
+# Fail a replay whose batch lacks the rollout's rlk_h3_* digest fields.
+require_rollout_digests: true
+
+# Refuse to replay while sample_h3_transition is the upstream scheduler.
+require_patched_transition: true
+
+# Refuse to build unless RL_KERNEL_H3_MODE=strict.
+require_strict_mode: true
+
+# Whether this engine is forward only (not supported).
+forward_only: false

@@ -1,0 +1,31 @@
+# [rl-kernel/h3 fork] Reference config for diffusion/model_engine=rl_kernel_h3. The grid engine has no
+# reference policy (it refuses forward_only); this file exists so the defaults list resolves.
+# defaults specify the default config from each component
+defaults:
+
+  # diffusion ref config, inheriting from trainer/config/diffusion/ref/diffusion_ref.yaml
+  - diffusion_ref
+
+  # RL-Kernel H3 engine config
+  - ../engine@rl_kernel_h3: diffusion_rl_kernel_h3
+
+  # RL-Kernel H3 optimizer config
+  - ../../optim@optim: rl_kernel_h3
+
+  # per-role profiler config, inheriting from trainer/config/profiler/profiler.yaml
+  - ../../profiler@profiler: profiler
+
+  # load the reference default config, then apply the fields in the current yaml
+  - _self_
+
+# Target class for this configuration
+_target_: verl_omni.integrations.rl_kernel.engine.config.RLKernelH3DiffusionActorConfig
+
+# Training strategy.
+strategy: rl_kernel_h3
+
+# RL-Kernel H3 engine config
+rl_kernel_h3:
+
+  # ref model is forward only (refused by the engine if ever built)
+  forward_only: true

@@ -1,0 +1,33 @@
+# [rl-kernel/h3 fork] AdamW (single-tensor kernels) for the RL-Kernel H3 grid engine.
+# Target class for this configuration
+_target_: verl_omni.integrations.rl_kernel.engine.config.RLKernelH3OptimizerConfig
+
+# Optimizer type; only adamw.
+optimizer: adamw
+
+# Learning rate (recipe: 3e-4).
+lr: 3e-4
+
+# LR warmup steps ratio; must be 0.
+lr_warmup_steps_ratio: 0.0
+
+# LR warmup steps; must be <= 0.
+lr_warmup_steps: -1
+
+# Total training steps
+total_training_steps: -1
+
+# Weight decay (recipe: 1e-4).
+weight_decay: 1e-4
+
+# Betas for Adam optimizer
+betas: [0.9, 0.999]
+
+# Adam epsilon
+eps: 1e-8
+
+# Clip gradient (exact global norm)
+clip_grad: 1.0
+
+# LR scheduler type; only constant.
+lr_scheduler_type: constant

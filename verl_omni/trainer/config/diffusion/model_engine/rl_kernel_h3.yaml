@@ -1,0 +1,3 @@
+# @package _global_
+# [rl-kernel/h3 fork] RL-Kernel H3 grid actor engine (TP4 x CP2, DP = 1); see verl_omni/integrations/rl_kernel/engine.
+model_engine: rl_kernel_h3
