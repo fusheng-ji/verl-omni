@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Sequence
 from typing import Any
 
@@ -426,6 +427,13 @@ class MiniMaxH3PipelineWithLogProb(MiniMaxH3WeightSyncMixin, MiniMaxH3Pipeline):
         step_indices = []
         selected_video_sigmas = []
         selected_audio_sigmas = []
+        # RL-Kernel hook (fork branch rl-kernel/h3 only): per-SDE-step digests for the R/R gate.
+        # Created only with RL_KERNEL_H3_MODE=strict; None (the default "off") records nothing.
+        rlk_step_digests = None
+        if os.environ.get("RL_KERNEL_H3_MODE", "off") == "strict":
+            from verl_omni.integrations.rl_kernel.rollout.step_digests import StepDigestRecorder
+
+            rlk_step_digests = StepDigestRecorder()
 
         transformer = self._transformer_for_task(task)
         with self._resident_dit_layers_on_device(enabled=transformer is self.transformer):
@@ -483,6 +491,13 @@ class MiniMaxH3PipelineWithLogProb(MiniMaxH3WeightSyncMixin, MiniMaxH3Pipeline):
                         audio_log_prob = audio_transition[1]
                         if video_log_prob is None or audio_log_prob is None:
                             raise RuntimeError("MiniMax H3 rollout did not compute log probabilities.")
+                        if rlk_step_digests is not None:  # RL-Kernel hook (strict only), see above
+                            rlk_step_digests.record(
+                                video_velocity[branch.update_mask_dev].unsqueeze(0),
+                                audio_velocity[branch.audio_update_mask_dev].unsqueeze(0),
+                                video_transition[2],
+                                audio_transition[2],
+                            )
                         if task == "ref2va":
                             current_video = video_rows[branch.update_mask_dev]
                             current_audio = audio_rows[branch.audio_update_mask_dev]
@@ -535,6 +550,8 @@ class MiniMaxH3PipelineWithLogProb(MiniMaxH3WeightSyncMixin, MiniMaxH3Pipeline):
             ),
             **replay_outputs,
         }
+        if rlk_step_digests is not None:  # RL-Kernel hook (strict only): rlk_h3_*_digest fields
+            self._flow_grpo_trajectory.update(rlk_step_digests.fields())
 
         video_latent = minimax_h3_unpatchify_video_tokens(
             video_rows[branch.update_mask_dev],
@@ -596,6 +613,10 @@ class MiniMaxH3PipelineWithLogProb(MiniMaxH3WeightSyncMixin, MiniMaxH3Pipeline):
             "condition_audio_row_count",
             "ref_block_meta",
             "ref_block_count",
+            # RL-Kernel hook (fork only): present in the trajectory in strict mode only, so the
+            # filter below drops them in the default mode "off".
+            "rlk_h3_velocity_digest",
+            "rlk_h3_mean_digest",
         )
         replay_fields = tuple(key for key in replay_fields if key in trajectory)
         # With model-level CPU offload, vLLM-Omni leaves a meta placeholder on ranks that do not reply;
