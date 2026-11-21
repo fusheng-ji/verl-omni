@@ -1205,6 +1205,16 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 await self.checkpoint_engine.send_weights(per_tensor_param, global_steps=global_steps)
             return
 
+        # RL-Kernel hook (fork branch rl-kernel/h3 only, not upstream). With RL_KERNEL_H3_MODE=strict and an
+        # actor engine that exports RL-Kernel LoRA shards (strategy rl_kernel_h3), the LoRA goes to the
+        # rollout's RL-Kernel H3 binding (verl_omni/integrations/rl_kernel/rollout/sync_hook.py) instead of
+        # vLLM's LoRA layers. The default mode "off" never enters this branch.
+        if os.environ.get("RL_KERNEL_H3_MODE", "off") == "strict":
+            from verl_omni.integrations.rl_kernel.rollout import sync_hook as _rlk_sync
+
+            if _rlk_sync.use_rl_kernel_sync(self.actor.engine):
+                return await _rlk_sync.rl_kernel_h3_update_weights(self, global_steps)
+
         # Per-component wall-clock timings (seconds) for monitoring.
         timings: dict[str, float] = {}
         update_weights_start = time.perf_counter()
