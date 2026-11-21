@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Configs of the ``rl_kernel_h3`` actor engine (fork ``rl-kernel/h3`` only, not for upstream).
+
+Selected by the Hydra group ``diffusion/model_engine=rl_kernel_h3``, which sets
+``actor_rollout_ref.actor.strategy=rl_kernel_h3`` and builds
+:class:`RLKernelH3DiffusionActorConfig`; the engine then receives
+:class:`RLKernelH3EngineConfig` and :class:`RLKernelH3OptimizerConfig`.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from verl.workers.config.engine import EngineConfig
+from verl.workers.config.optimizer import OptimizerConfig
+
+from verl_omni.workers.config.diffusion.actor import DiffusionActorConfig
+
+__all__ = [
+    "RL_KERNEL_H3_STRATEGY",
+    "RLKernelH3EngineConfig",
+    "RLKernelH3OptimizerConfig",
+    "RLKernelH3DiffusionActorConfig",
+]
+
+RL_KERNEL_H3_STRATEGY = "rl_kernel_h3"
+
+# The run's topology (FORK-INTERFACE.md): actor TP4 x CP2 on 8 ranks, one rollout replica per CP rank.
+SUPPORTED_GRIDS = {(4, 2)}
+
+
+@dataclass
+class RLKernelH3EngineConfig(EngineConfig):
+    """RL-Kernel H3 grid engine (``h3-grid-train-v1``): TP x CP on the default process group, DP = 1."""
+
+    _mutable_fields = EngineConfig._mutable_fields | {"strategy"}
+
+    # The backend registered in EngineRegistry.
+    strategy: str = RL_KERNEL_H3_STRATEGY
+
+    # Tensor-parallel size of the grid; equals the rollout replica's TP size (one shard file per TP rank).
+    tp: int = 4
+
+    # Context-parallel size of the grid; one rollout replica per CP rank.
+    cp: int = 2
+
+    # How the CP ranks split attention: "ring" or "ulysses" (both reproduce the single-GPU run bitwise).
+    cp_mode: str = "ring"
+
+    # Shard the residual-stream rows across the TP group; needs each CP rank's rows % tp == 0.
+    sequence_parallel: bool = False
+
+    # False runs the 8 boundary modules (proj_in/out, refiner, ...) on Diffusers' code; required on B200.
+    strict_boundaries: bool = False
+
+    # LoRA on the 2 token-refiner blocks as well as the 50 transformer blocks (the recipe's targets).
+    refiner_lora: bool = True
+
+    # Seed of RL-Kernel's own LoRA A draw (B = 0); not peft's RNG stream.
+    lora_seed: int = 0
+
+    # Fail a replay pass whose batch lacks the rollout's rlk_h3_* digest fields (R/R gate input).
+    require_rollout_digests: bool = True
+
+    # Refuse to replay while sample_h3_transition is still the upstream scheduler (R/R needs RL-Kernel's).
+    require_patched_transition: bool = True
+
+    # Refuse to build unless RL_KERNEL_H3_MODE=strict (the R/R arm).
+    require_strict_mode: bool = True
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.strategy != RL_KERNEL_H3_STRATEGY:
+            raise ValueError(f"rl_kernel_h3 engine requires strategy={RL_KERNEL_H3_STRATEGY!r}, got {self.strategy!r}")
+        if (self.tp, self.cp) not in SUPPORTED_GRIDS:
+            raise ValueError(f"Invalid grid tp={self.tp} x cp={self.cp}. Must be one of {sorted(SUPPORTED_GRIDS)}")
+        valid_cp_modes = {"ring", "ulysses"}
+        if self.cp_mode not in valid_cp_modes:
+            raise ValueError(f"Invalid cp_mode: {self.cp_mode}. Must be one of {sorted(valid_cp_modes)}")
+        if self.param_offload or self.optimizer_offload:
+            raise ValueError("rl_kernel_h3 engine does not support param_offload or optimizer_offload")
+        if self.strict_boundaries and self.refiner_lora:
+            raise ValueError(
+                "refiner_lora runs on the provider refiner: strict_boundaries=True would ignore it "
+                "(H3GridActor refuses the combination)"
+            )
+
+
+@dataclass
+class RLKernelH3OptimizerConfig(OptimizerConfig):
+    """AdamW with single-tensor kernels (``H3GridActor``'s ``make_optimizer``), constant learning rate."""
+
+    # Optimizer type; only "adamw" (RL-Kernel make_optimizer: foreach=False, fused=False).
+    optimizer: str = "adamw"
+
+    # Adam epsilon (torch default, as in the recipe).
+    eps: float = 1e-8
+
+    # LR scheduler type; only "constant" (the recipe's).
+    lr_scheduler_type: str = "constant"
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.optimizer != "adamw":
+            raise ValueError(f"Invalid optimizer: {self.optimizer}. Must be one of ['adamw']")
+        if self.lr_scheduler_type != "constant":
+            raise ValueError(f"Invalid lr_scheduler_type: {self.lr_scheduler_type}. Must be one of ['constant']")
+        if (self.lr_warmup_steps or 0) > 0 or self.lr_warmup_steps_ratio != 0.0:
+            raise ValueError("rl_kernel_h3 engine runs a constant learning rate without warmup")
+        if self.clip_grad is None or not self.clip_grad > 0:
+            raise ValueError(f"rl_kernel_h3 engine needs a positive clip_grad, got {self.clip_grad}")
+
+
+@dataclass
+class RLKernelH3DiffusionActorConfig(DiffusionActorConfig):
+    """Diffusion actor whose engine is the RL-Kernel H3 grid (``strategy=rl_kernel_h3``)."""
+
+    strategy: str = RL_KERNEL_H3_STRATEGY
+    rl_kernel_h3: RLKernelH3EngineConfig = field(default_factory=RLKernelH3EngineConfig)
+    optim: RLKernelH3OptimizerConfig = field(default_factory=RLKernelH3OptimizerConfig)
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.strategy != RL_KERNEL_H3_STRATEGY:
+            raise ValueError(f"RLKernelH3DiffusionActorConfig requires strategy={RL_KERNEL_H3_STRATEGY!r}")
+        self.engine = self.rl_kernel_h3

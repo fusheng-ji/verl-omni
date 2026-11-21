@@ -1,0 +1,30 @@
+# [rl-kernel/h3 fork] Diffusion actor on the RL-Kernel H3 grid engine.
+# Format checks enforced on CI:
+# 1. Comments must appear above each field.
+# 2. There must be a blank line between each field.
+# 3. Inline comments (after a field on the same line) are not allowed.
+# 4. Indentation level is respected for nested fields.
+
+# defaults specify the default config from each component
+defaults:
+
+  # RL-Kernel H3 optimizer config
+  - ../../optim@optim: rl_kernel_h3
+
+  # RL-Kernel H3 engine config
+  - ../engine@rl_kernel_h3: diffusion_rl_kernel_h3
+
+  # per-role profiler config, inheriting from trainer/config/profiler/profiler.yaml
+  - ../../profiler@profiler: profiler
+
+  # diffusion actor config, inheriting from trainer/config/diffusion/actor/diffusion_actor.yaml
+  - diffusion_actor
+
+  # load the reference default config, then apply the fields in the current yaml
+  - _self_
+
+# Target class for this configuration
+_target_: verl_omni.integrations.rl_kernel.engine.config.RLKernelH3DiffusionActorConfig
+
+# Training strategy.
+strategy: rl_kernel_h3
