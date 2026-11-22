@@ -43,6 +43,10 @@ if ((NUM_GPUS != 8 || ROLLOUT_TP != 4)); then
     exit 1
 fi
 TEXT_ENCODER_TP=${TEXT_ENCODER_TP:-$ROLLOUT_TP}
+# The recipe's FA3 pair needs Hopper (vLLM-Omni refuses FLASH_ATTN_3_HUB off cc 9.x); on B200 (cc 10.0)
+# pass ACTOR_ATTN_BACKEND=native ROLLOUT_ATTN_BACKEND=TORCH_SDPA, the pair verl-omni accepts there.
+ACTOR_ATTN_BACKEND=${ACTOR_ATTN_BACKEND:-_flash_3_varlen_hub}
+ROLLOUT_ATTN_BACKEND=${ROLLOUT_ATTN_BACKEND:-FLASH_ATTN_3_HUB}
 REWARD_DEVICE=${REWARD_DEVICE:-cuda}
 REWARD_NUM_WORKERS=${REWARD_NUM_WORKERS:-1}
 TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-8}
@@ -96,7 +100,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.model.config_path=$ACTOR_CONFIG_PATH \
     actor_rollout_ref.model.algorithm=flow_grpo \
     actor_rollout_ref.model.transformer_subfolder=transformer \
-    actor_rollout_ref.model.attn_backend=_flash_3_varlen_hub \
+    actor_rollout_ref.model.attn_backend=$ACTOR_ATTN_BACKEND \
     actor_rollout_ref.model.enable_gradient_checkpointing=True \
     actor_rollout_ref.model.lora_rank=64 \
     actor_rollout_ref.model.lora_alpha=128 \
@@ -109,7 +113,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.actor.use_kl_loss=False \
     actor_rollout_ref.rollout.name=vllm_omni \
-    actor_rollout_ref.rollout.rollout_attn_backend=FLASH_ATTN_3_HUB \
+    actor_rollout_ref.rollout.rollout_attn_backend=$ROLLOUT_ATTN_BACKEND \
     actor_rollout_ref.rollout.tensor_model_parallel_size=$ROLLOUT_TP \
     actor_rollout_ref.rollout.text_encoder_tp_size=$TEXT_ENCODER_TP \
     actor_rollout_ref.rollout.enforce_eager=True \
