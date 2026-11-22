@@ -6,7 +6,7 @@
 # (2 replicas on 8 GPUs, stock worker extension, stock LoRA sync), request mode. The actor topology differs
 # from the R/R arm (FSDP2 + SP2 vs the RL-Kernel TP4 x CP2 grid); report it with the results.
 # Workload, rewards and seeds are the R/R script's (run_minimax_h3_t2va_lora_v1_rl_kernel_rr.sh): 256x384,
-# 33 frames, 10 inference steps, SDE window 3 in [0, 8], 4 prompts x n=4, mini-batch 2 prompts, 8 steps.
+# 121 frames, 10 inference steps, SDE window 3 in [0, 8], 4 prompts x n=4, mini-batch 2 prompts, 8 steps.
 # The rollout records no rlk_h3_* digests in off mode, so the P/P train-vs-rollout gauge is upstream's
 # rollout_corr/logprob_abs_diff_{mean,max}.
 #
@@ -51,7 +51,8 @@ MINI_BATCH_PROMPTS=${MINI_BATCH_PROMPTS:-2}
 ASPECT_RATIO=${ASPECT_RATIO:-16:9}
 HEIGHT=${HEIGHT:-256}
 WIDTH=${WIDTH:-384}
-NUM_FRAMES=${NUM_FRAMES:-33}
+# The recipe's 121 frames: H3 serves 4-15 s at 24 fps (17n+5 frames), so 33 (1.4 s) is refused.
+NUM_FRAMES=${NUM_FRAMES:-121}
 INFER_STEPS=${INFER_STEPS:-10}
 SAVE_FREQ=${SAVE_FREQ:--1}
 LOGGER=${LOGGER:-'["console"]'}

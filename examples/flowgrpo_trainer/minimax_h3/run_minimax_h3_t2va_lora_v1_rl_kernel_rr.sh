@@ -9,7 +9,7 @@
 #     are dropped (the engine refuses an FSDP engine config);
 #   * rollout: vLLM-Omni TP4 -> 2 replicas on 8 GPUs, request mode (step_execution=False), enforce_eager,
 #     worker extension RLKernelH3OmniWorkerExtension (binds RL-Kernel's H3 DiT on the first weight sync);
-#   * G6 workload: 256x384, 33 frames, 10 inference steps, SDE window 3 in [0, 8], 4 prompts x n=4,
+#   * G6 workload: 256x384, 121 frames, 10 inference steps, SDE window 3 in [0, 8], 4 prompts x n=4,
 #     mini-batch 2 prompts (2 optimizer steps per training step), 8 training steps; validation off.
 # Rewards (CLAP + ImageBind, weighted sum) and seeds (data 42, rollout 42, SDE window 42) are the recipe's.
 # R/R gate per training step (old-log-prob pass): rollout_corr/rlk_velocity_mismatch == 0 and
@@ -59,7 +59,8 @@ MINI_BATCH_PROMPTS=${MINI_BATCH_PROMPTS:-2}
 ASPECT_RATIO=${ASPECT_RATIO:-16:9}
 HEIGHT=${HEIGHT:-256}
 WIDTH=${WIDTH:-384}
-NUM_FRAMES=${NUM_FRAMES:-33}
+# The recipe's 121 frames: H3 serves 4-15 s at 24 fps (17n+5 frames), so 33 (1.4 s) is refused.
+NUM_FRAMES=${NUM_FRAMES:-121}
 INFER_STEPS=${INFER_STEPS:-10}
 SAVE_FREQ=${SAVE_FREQ:--1}
 LOGGER=${LOGGER:-'["console"]'}
