@@ -47,6 +47,9 @@ TEXT_ENCODER_TP=${TEXT_ENCODER_TP:-$ROLLOUT_TP}
 # pass ACTOR_ATTN_BACKEND=native ROLLOUT_ATTN_BACKEND=TORCH_SDPA, the pair verl-omni accepts there.
 ACTOR_ATTN_BACKEND=${ACTOR_ATTN_BACKEND:-_flash_3_varlen_hub}
 ROLLOUT_ATTN_BACKEND=${ROLLOUT_ATTN_BACKEND:-FLASH_ATTN_3_HUB}
+# vLLM-Omni loads the release's video_vae through its auto_map (modeling code shipped with the checkpoint)
+# only with trust_remote_code; ROLLOUT_TRUST_REMOTE_CODE=True allows it (as the upstream MLU H3 recipe does).
+ROLLOUT_TRUST_REMOTE_CODE=${ROLLOUT_TRUST_REMOTE_CODE:-False}
 REWARD_DEVICE=${REWARD_DEVICE:-cuda}
 REWARD_NUM_WORKERS=${REWARD_NUM_WORKERS:-1}
 TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-8}
@@ -114,6 +117,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.actor.use_kl_loss=False \
     actor_rollout_ref.rollout.name=vllm_omni \
     actor_rollout_ref.rollout.rollout_attn_backend=$ROLLOUT_ATTN_BACKEND \
+    +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.trust_remote_code=$ROLLOUT_TRUST_REMOTE_CODE \
     actor_rollout_ref.rollout.tensor_model_parallel_size=$ROLLOUT_TP \
     actor_rollout_ref.rollout.text_encoder_tp_size=$TEXT_ENCODER_TP \
     actor_rollout_ref.rollout.enforce_eager=True \
