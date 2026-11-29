@@ -47,6 +47,10 @@ class RLKernelH3EngineConfig(EngineConfig):
     # How the CP ranks split attention: "ring" or "ulysses" (both reproduce the single-GPU run bitwise).
     cp_mode: str = "ring"
 
+    # The grid's attention: "h3_full" (#553's kernels, ring or Ulysses) or "fa4" (FlashAttention 4 with its
+    # deterministic backward, Ulysses only); the rollout runs the same one.
+    attention: str = "h3_full"
+
     # Shard the residual-stream rows across the TP group; needs each CP rank's rows % tp == 0.
     sequence_parallel: bool = False
 
@@ -77,6 +81,11 @@ class RLKernelH3EngineConfig(EngineConfig):
         valid_cp_modes = {"ring", "ulysses"}
         if self.cp_mode not in valid_cp_modes:
             raise ValueError(f"Invalid cp_mode: {self.cp_mode}. Must be one of {sorted(valid_cp_modes)}")
+        valid_attentions = {"h3_full", "fa4"}
+        if self.attention not in valid_attentions:
+            raise ValueError(f"Invalid attention: {self.attention}. Must be one of {sorted(valid_attentions)}")
+        if self.attention == "fa4" and self.cp_mode != "ulysses":
+            raise ValueError("attention='fa4' needs cp_mode='ulysses' (the ring continues #553's dK/dV chain)")
         if self.param_offload or self.optimizer_offload:
             raise ValueError("rl_kernel_h3 engine does not support param_offload or optimizer_offload")
         if self.strict_boundaries and self.refiner_lora:

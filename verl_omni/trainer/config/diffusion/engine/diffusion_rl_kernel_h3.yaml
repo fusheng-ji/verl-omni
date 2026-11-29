@@ -20,6 +20,9 @@ cp: 2
 # How CP ranks split attention: ring or ulysses.
 cp_mode: ring
 
+# The grid's attention (the rollout runs the same): h3_full (#553) or fa4 (FlashAttention 4, deterministic; ulysses only).
+attention: h3_full
+
 # Shard residual-stream rows over the TP group; needs each CP rank's rows divisible by tp.
 sequence_parallel: false
 

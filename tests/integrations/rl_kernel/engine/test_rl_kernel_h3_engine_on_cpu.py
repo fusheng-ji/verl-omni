@@ -375,6 +375,8 @@ def test_refuses_foreign_engine_config_and_forward_only(monkeypatch, strict_mode
         {"tp": 8, "cp": 1},
         {"tp": 2, "cp": 4},
         {"cp_mode": "allgather"},
+        {"attention": "sdpa"},
+        {"attention": "fa4"},  # the ring cannot continue FA4's dK/dV: needs cp_mode="ulysses"
         {"strict_boundaries": True},
         {"strategy": "fsdp2"},
     ],
@@ -382,6 +384,12 @@ def test_refuses_foreign_engine_config_and_forward_only(monkeypatch, strict_mode
 def test_engine_config_refusals(kwargs):
     with pytest.raises(ValueError):
         RLKernelH3EngineConfig(**kwargs)
+
+
+def test_fa4_attention_with_ulysses_is_allowed():
+    cfg = RLKernelH3EngineConfig(attention="fa4", cp_mode="ulysses")
+    assert (cfg.attention, cfg.cp_mode) == ("fa4", "ulysses")
+    assert RLKernelH3EngineConfig().attention == "h3_full"
 
 
 def test_strict_boundaries_without_refiner_lora_is_allowed():
@@ -644,6 +652,7 @@ def test_capabilities(monkeypatch, rank):
         "cp_rank": rank // 4,
         "lora_scale": 2.0,
         "strict_boundaries": False,
+        "attention": "h3_full",
         "transformer_dir": "/ckpt/MiniMax-H3/transformer",
         "refiner_lora": True,
     }

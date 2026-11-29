@@ -257,7 +257,7 @@ class RLKernelH3Engine(BaseEngine):
         torch.backends.cudnn.allow_tf32 = False
         self._device = torch.device(get_device_name(), get_device_id())
 
-        grid = h3_tp.make_grid(self.tp, self.cp, attention="h3_full", cp_mode=cfg.cp_mode)
+        grid = h3_tp.make_grid(self.tp, self.cp, attention=cfg.attention, cp_mode=cfg.cp_mode)
         if (grid.tp_rank, grid.cp_rank) != (self.tp_rank, self.cp_rank):
             raise RuntimeError(f"grid rank ({grid.tp_rank}, {grid.cp_rank}) != ({self.tp_rank}, {self.cp_rank})")
         model = h3_sharded_load.load_sharded_model(self.transformer_dir, self.tp, grid.tp_rank, self._device)
@@ -613,6 +613,7 @@ class RLKernelH3Engine(BaseEngine):
             "cp_rank": self.cp_rank,
             "lora_scale": float(self.actor.scale),
             "strict_boundaries": bool(self.engine_config.strict_boundaries),
+            "attention": str(self.engine_config.attention),
             "transformer_dir": self.transformer_dir,
             "refiner_lora": bool(self.engine_config.refiner_lora),
         }
