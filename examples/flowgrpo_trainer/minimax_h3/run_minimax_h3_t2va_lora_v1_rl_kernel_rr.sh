@@ -42,6 +42,13 @@ if ((NUM_GPUS != 8 || ROLLOUT_TP != 4)); then
     echo "the R/R grid is fixed: 8 GPUs, rollout TP4 (2 replicas), actor TP4 x CP2" >&2
     exit 1
 fi
+# NNODES > 1 (an external Ray cluster, RAY_ADDRESS set): the GPUs split evenly over the nodes and each rollout
+# replica stays inside one node (vLLM-Omni TP over NVLink).
+NNODES=${NNODES:-1}
+if ((NNODES <= 0 || NUM_GPUS % NNODES != 0 || (NUM_GPUS / NNODES) % ROLLOUT_TP != 0)); then
+    echo "NUM_GPUS ($NUM_GPUS) must split evenly over NNODES ($NNODES) nodes, each a multiple of ROLLOUT_TP ($ROLLOUT_TP)" >&2
+    exit 1
+fi
 TEXT_ENCODER_TP=${TEXT_ENCODER_TP:-$ROLLOUT_TP}
 # The recipe's FA3 pair needs Hopper (vLLM-Omni refuses FLASH_ATTN_3_HUB off cc 9.x); on B200 (cc 10.0)
 # pass ACTOR_ATTN_BACKEND=native ROLLOUT_ATTN_BACKEND=TORCH_SDPA, the pair verl-omni accepts there.
@@ -178,8 +185,8 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     trainer.video_fps=24 \
     trainer.val_before_train=False \
     trainer.test_freq=-1 \
-    trainer.n_gpus_per_node=$NUM_GPUS \
-    trainer.nnodes=1 \
+    trainer.n_gpus_per_node=$((NUM_GPUS / NNODES)) \
+    trainer.nnodes=$NNODES \
     trainer.save_freq=$SAVE_FREQ \
     trainer.max_actor_ckpt_to_keep=1 \
     trainer.total_epochs=15 \
