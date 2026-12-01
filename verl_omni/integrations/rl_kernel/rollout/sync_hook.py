@@ -258,6 +258,8 @@ async def _drive_replica(worker: Any, state: _SyncState, source: str, scale: flo
                 "strict_boundaries": bool(caps["strict_boundaries"]),
                 # the actor's attention (older actors report none: #553, the only one they had)
                 "attention": str(caps.get("attention", "h3_full")),
+                # the actor's LoRA products (older actors report none: ieee, the only one they had)
+                "lora_gemm": str(caps.get("lora_gemm", "ieee")),
                 "release_weights": True,
             },
         )

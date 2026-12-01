@@ -51,6 +51,10 @@ class RLKernelH3EngineConfig(EngineConfig):
     # deterministic backward, Ulysses only); the rollout runs the same one.
     attention: str = "h3_full"
 
+    # The LoRA products: "ieee" (FP32 arithmetic, RL-Kernel's h3-parallel-lora-v2) or "fast" (the BF16-valued
+    # products on BF16 tensor cores, h3-parallel-lora-fast-v1: other bytes, 5-12x faster); the rollout runs the same.
+    lora_gemm: str = "ieee"
+
     # Shard the residual-stream rows across the TP group: true needs each CP rank's rows % tp == 0 on every
     # sequence; "auto" shards a sequence only when its rows split so (G6 packs vary with the prompt). Same bytes.
     sequence_parallel: bool | str = False
@@ -85,6 +89,9 @@ class RLKernelH3EngineConfig(EngineConfig):
         valid_attentions = {"h3_full", "fa4"}
         if self.attention not in valid_attentions:
             raise ValueError(f"Invalid attention: {self.attention}. Must be one of {sorted(valid_attentions)}")
+        valid_lora_gemms = {"ieee", "fast"}
+        if self.lora_gemm not in valid_lora_gemms:
+            raise ValueError(f"Invalid lora_gemm: {self.lora_gemm}. Must be one of {sorted(valid_lora_gemms)}")
         if not (isinstance(self.sequence_parallel, bool) or self.sequence_parallel == "auto"):
             raise ValueError(f"Invalid sequence_parallel: {self.sequence_parallel!r}. Must be true, false or 'auto'")
         if self.attention == "fa4" and self.cp_mode != "ulysses":

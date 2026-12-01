@@ -23,6 +23,9 @@ cp_mode: ring
 # The grid's attention (the rollout runs the same): h3_full (#553) or fa4 (FlashAttention 4, deterministic; ulysses only).
 attention: h3_full
 
+# The LoRA products (the rollout runs the same): ieee (FP32 arithmetic) or fast (BF16-valued products on BF16 tensor cores; other bytes).
+lora_gemm: ieee
+
 # Shard residual-stream rows over the TP group: true needs each CP rank's rows divisible by tp; auto only where they are.
 sequence_parallel: false
 

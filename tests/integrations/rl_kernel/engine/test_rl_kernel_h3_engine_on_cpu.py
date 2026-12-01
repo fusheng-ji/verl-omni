@@ -377,6 +377,7 @@ def test_refuses_foreign_engine_config_and_forward_only(monkeypatch, strict_mode
         {"cp_mode": "allgather"},
         {"attention": "sdpa"},
         {"attention": "fa4"},  # the ring cannot continue FA4's dK/dV: needs cp_mode="ulysses"
+        {"lora_gemm": "tc"},
         {"strict_boundaries": True},
         {"strategy": "fsdp2"},
         {"sequence_parallel": "on"},
@@ -392,6 +393,12 @@ def test_fa4_attention_with_ulysses_is_allowed():
     cfg = RLKernelH3EngineConfig(attention="fa4", cp_mode="ulysses")
     assert (cfg.attention, cfg.cp_mode) == ("fa4", "ulysses")
     assert RLKernelH3EngineConfig().attention == "h3_full"
+
+
+@pytest.mark.parametrize("lora_gemm", ["ieee", "fast"])
+def test_lora_gemm_values(lora_gemm):
+    assert RLKernelH3EngineConfig(lora_gemm=lora_gemm).lora_gemm == lora_gemm
+    assert RLKernelH3EngineConfig().lora_gemm == "ieee"
 
 
 @pytest.mark.parametrize("sp", [False, True, "auto"])
@@ -660,6 +667,7 @@ def test_capabilities(monkeypatch, rank):
         "lora_scale": 2.0,
         "strict_boundaries": False,
         "attention": "h3_full",
+        "lora_gemm": "ieee",
         "transformer_dir": "/ckpt/MiniMax-H3/transformer",
         "refiner_lora": True,
     }
