@@ -32,6 +32,13 @@ if ((ROLLOUT_TP <= 0 || NUM_GPUS % ROLLOUT_TP != 0)); then
     echo "NUM_GPUS ($NUM_GPUS) must be a positive multiple of ROLLOUT_TP ($ROLLOUT_TP)." >&2
     exit 1
 fi
+# NNODES > 1 (an external Ray cluster, RAY_ADDRESS set): the GPUs split evenly over the nodes and each rollout
+# replica stays inside one node (vLLM-Omni TP over NVLink).
+NNODES=${NNODES:-1}
+if ((NNODES <= 0 || NUM_GPUS % NNODES != 0 || (NUM_GPUS / NNODES) % ROLLOUT_TP != 0)); then
+    echo "NUM_GPUS ($NUM_GPUS) must split evenly over NNODES ($NNODES) nodes, each a multiple of ROLLOUT_TP ($ROLLOUT_TP)" >&2
+    exit 1
+fi
 # The recipe leaves enforce_eager at the rollout default; ENFORCE_EAGER=True matches the R/R rollout flag.
 ENFORCE_EAGER=${ENFORCE_EAGER:-False}
 TEXT_ENCODER_TP=${TEXT_ENCODER_TP:-$ROLLOUT_TP}
@@ -169,8 +176,8 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     trainer.video_fps=24 \
     trainer.val_before_train=False \
     trainer.test_freq=-1 \
-    trainer.n_gpus_per_node=$NUM_GPUS \
-    trainer.nnodes=1 \
+    trainer.n_gpus_per_node=$((NUM_GPUS / NNODES)) \
+    trainer.nnodes=$NNODES \
     trainer.save_freq=$SAVE_FREQ \
     trainer.max_actor_ckpt_to_keep=1 \
     trainer.total_epochs=15 \
