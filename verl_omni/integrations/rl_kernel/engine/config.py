@@ -51,8 +51,9 @@ class RLKernelH3EngineConfig(EngineConfig):
     # deterministic backward, Ulysses only); the rollout runs the same one.
     attention: str = "h3_full"
 
-    # Shard the residual-stream rows across the TP group; needs each CP rank's rows % tp == 0.
-    sequence_parallel: bool = False
+    # Shard the residual-stream rows across the TP group: true needs each CP rank's rows % tp == 0 on every
+    # sequence; "auto" shards a sequence only when its rows split so (G6 packs vary with the prompt). Same bytes.
+    sequence_parallel: bool | str = False
 
     # False runs the 8 boundary modules (proj_in/out, refiner, ...) on Diffusers' code; required on B200.
     strict_boundaries: bool = False
@@ -84,6 +85,8 @@ class RLKernelH3EngineConfig(EngineConfig):
         valid_attentions = {"h3_full", "fa4"}
         if self.attention not in valid_attentions:
             raise ValueError(f"Invalid attention: {self.attention}. Must be one of {sorted(valid_attentions)}")
+        if not (isinstance(self.sequence_parallel, bool) or self.sequence_parallel == "auto"):
+            raise ValueError(f"Invalid sequence_parallel: {self.sequence_parallel!r}. Must be true, false or 'auto'")
         if self.attention == "fa4" and self.cp_mode != "ulysses":
             raise ValueError("attention='fa4' needs cp_mode='ulysses' (the ring continues #553's dK/dV chain)")
         if self.param_offload or self.optimizer_offload:

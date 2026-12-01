@@ -379,6 +379,8 @@ def test_refuses_foreign_engine_config_and_forward_only(monkeypatch, strict_mode
         {"attention": "fa4"},  # the ring cannot continue FA4's dK/dV: needs cp_mode="ulysses"
         {"strict_boundaries": True},
         {"strategy": "fsdp2"},
+        {"sequence_parallel": "on"},
+        {"sequence_parallel": 1},
     ],
 )
 def test_engine_config_refusals(kwargs):
@@ -390,6 +392,11 @@ def test_fa4_attention_with_ulysses_is_allowed():
     cfg = RLKernelH3EngineConfig(attention="fa4", cp_mode="ulysses")
     assert (cfg.attention, cfg.cp_mode) == ("fa4", "ulysses")
     assert RLKernelH3EngineConfig().attention == "h3_full"
+
+
+@pytest.mark.parametrize("sp", [False, True, "auto"])
+def test_sequence_parallel_values(sp):
+    assert RLKernelH3EngineConfig(sequence_parallel=sp).sequence_parallel == sp
 
 
 def test_strict_boundaries_without_refiner_lora_is_allowed():
