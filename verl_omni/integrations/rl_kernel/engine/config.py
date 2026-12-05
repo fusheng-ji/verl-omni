@@ -25,13 +25,14 @@ __all__ = [
 
 RL_KERNEL_H3_STRATEGY = "rl_kernel_h3"
 
-# The run's topology (FORK-INTERFACE.md): actor TP4 x CP2 on 8 ranks, one rollout replica per CP rank.
-SUPPORTED_GRIDS = {(4, 2)}
+# The run's topology (FORK-INTERFACE.md): 8 actor ranks as TP4 x CP2, or TP4 x DP2 (two TP4 replicas that
+# split the passes); one rollout replica per (DP replica, CP rank). Keys are (tp, cp, dp).
+SUPPORTED_GRIDS = {(4, 2, 1), (4, 1, 2)}
 
 
 @dataclass
 class RLKernelH3EngineConfig(EngineConfig):
-    """RL-Kernel H3 grid engine (``h3-grid-train-v1``): TP x CP on the default process group, DP = 1."""
+    """RL-Kernel H3 grid engine (``h3-grid-train-v1``): TP x CP x DP on the default process group (verl DP = 1)."""
 
     _mutable_fields = EngineConfig._mutable_fields | {"strategy"}
 
@@ -43,6 +44,10 @@ class RLKernelH3EngineConfig(EngineConfig):
 
     # Context-parallel size of the grid; one rollout replica per CP rank.
     cp: int = 2
+
+    # Data-parallel replicas of the grid, internal to the engine (verl sees DP = 1): the replicas split the
+    # passes and add their LoRA gradients in pass order, the bytes of one replica running every pass.
+    dp: int = 1
 
     # How the CP ranks split attention: "ring" or "ulysses" (both reproduce the single-GPU run bitwise).
     cp_mode: str = "ring"
@@ -81,8 +86,11 @@ class RLKernelH3EngineConfig(EngineConfig):
         super().__post_init__()
         if self.strategy != RL_KERNEL_H3_STRATEGY:
             raise ValueError(f"rl_kernel_h3 engine requires strategy={RL_KERNEL_H3_STRATEGY!r}, got {self.strategy!r}")
-        if (self.tp, self.cp) not in SUPPORTED_GRIDS:
-            raise ValueError(f"Invalid grid tp={self.tp} x cp={self.cp}. Must be one of {sorted(SUPPORTED_GRIDS)}")
+        if (self.tp, self.cp, self.dp) not in SUPPORTED_GRIDS:
+            raise ValueError(
+                f"Invalid grid tp={self.tp} x cp={self.cp} x dp={self.dp}. Must be one of (tp, cp, dp) in "
+                f"{sorted(SUPPORTED_GRIDS)}"
+            )
         valid_cp_modes = {"ring", "ulysses"}
         if self.cp_mode not in valid_cp_modes:
             raise ValueError(f"Invalid cp_mode: {self.cp_mode}. Must be one of {sorted(valid_cp_modes)}")

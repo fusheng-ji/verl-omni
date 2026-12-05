@@ -323,7 +323,7 @@ def test_transformer_dir_without_config_path(monkeypatch, strict_mode):
 @pytest.mark.parametrize("world", [1, 4, 16])
 def test_refuses_other_world_sizes(monkeypatch, strict_mode, world):
     _world(monkeypatch, 0, world)
-    with pytest.raises(ValueError, match="DP > 1 is not supported"):
+    with pytest.raises(ValueError, match="the default process group has"):
         RLKernelH3Engine(_model_config(), _engine_config(), RLKernelH3OptimizerConfig(), CheckpointConfig())
 
 
@@ -808,3 +808,170 @@ def test_checkpoint_keeps_max_ckpt_to_keep(monkeypatch, tmp_path):
         engine.save_checkpoint(path, global_step=i, max_ckpt_to_keep=2)
     assert not os.path.exists(paths[0])
     assert os.path.isdir(paths[1]) and os.path.isdir(paths[2])
+
+
+# --- engine-internal DP (tp 4, cp 1, dp 2) -----------------------------------------------------------
+
+
+class _FakeDP:
+    """``all_gather_object`` over threads, one per DP replica."""
+
+    def __init__(self, dp):
+        import threading
+
+        self.local = threading.local()
+        self.slots = [None] * dp
+        self.barrier = threading.Barrier(dp)
+
+    def gather(self, value):
+        self.slots[self.local.rank] = value
+        self.barrier.wait()
+        got = list(self.slots)
+        self.barrier.wait()
+        return got
+
+    def all_gather_object(self, out, obj, group=None):
+        assert group == "column"
+        out[:] = self.gather(obj)
+
+    def run(self, fns):
+        import threading
+
+        errors, results = [], [None] * len(fns)
+
+        def go(rank, fn):
+            self.local.rank = rank
+            try:
+                results[rank] = fn()
+            except BaseException as exc:  # reported by the main thread
+                errors.append(exc)
+                self.barrier.abort()
+
+        threads = [threading.Thread(target=go, args=(r, f)) for r, f in enumerate(fns)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if errors:
+            raise errors[0]
+        return results
+
+
+class FakeDPActor(FakeGridActor):
+    """``H3GridActor``'s DP surface: deferred passes keep their gradients; ``exchange`` adds every
+    replica's in pass order."""
+
+    def __init__(self, fake, **kw):
+        super().__init__(**kw)
+        self.fake, self.pending, self.ran = fake, [], []
+
+    def forward_backward(self, inputs, loss_fn, defer=None):
+        assert defer is not None, "a DP actor's passes are deferred"
+        stash = [p.grad for p in self.parameters()]
+        for p in self.parameters():
+            p.grad = None
+        loss, out = super().forward_backward(inputs, loss_fn)
+        self.pending.append((defer, [p.grad.clone() for p in self.parameters()]))
+        for p, g in zip(self.parameters(), stash, strict=True):
+            p.grad = g
+        self.ran.append(defer)
+        return loss, out
+
+    def exchange(self):
+        mine, self.pending = self.pending, []
+        everyone = self.fake.gather(mine)
+        for _, grads in sorted((x for got in everyone for x in got), key=lambda x: x[0]):
+            for p, g in zip(self.parameters(), grads, strict=True):
+                p.grad = g.clone() if p.grad is None else p.grad.add_(g)
+
+
+def _dp_engines(monkeypatch, fake):
+    engines = []
+    for r in range(2):
+        actor = FakeDPActor(fake)
+        engine = _engine(monkeypatch, rank=4 * r, actor=actor, engine_config=_engine_config(cp=1, dp=2))
+        engine.grid = SimpleNamespace(dp_group="column")
+        engines.append(engine)
+    monkeypatch.setattr(h3_engine.dist, "all_gather_object", fake.all_gather_object)
+    return engines
+
+
+def _plain(metrics):
+    """Metrics comparable with ``==``: a verl ``Metric`` as its aggregation and values."""
+
+    def one(v):
+        if hasattr(v, "aggregation") and hasattr(v, "values"):
+            return (str(v.aggregation), [float(x) for x in v.values])
+        return v
+
+    return {k: one(v) for k, v in metrics.items()}
+
+
+def test_dp_config_values():
+    assert RLKernelH3EngineConfig(cp=1, dp=2).dp == 2
+    for bad in (dict(cp=2, dp=2), dict(cp=1, dp=1), dict(cp=1, dp=4)):
+        with pytest.raises(ValueError, match="Invalid grid"):
+            RLKernelH3EngineConfig(**bad)
+
+
+@pytest.mark.parametrize("rank", [0, 3, 4, 7])
+def test_dp_ranks_and_capabilities(monkeypatch, rank):
+    """Rollout replica k <-> actor DP replica k: the sync hook sees a TP4 x 2 grid of replicas."""
+    engine = _engine(monkeypatch, rank=rank, engine_config=_engine_config(cp=1, dp=2))
+    assert (engine.tp_rank, engine.cp_rank, engine.dp_rank) == (rank % 4, 0, rank // 4)
+    assert engine.get_data_parallel_size() == 1  # verl sees one replica: every rank gets the whole batch
+    caps = engine.rl_kernel_capabilities()
+    assert (caps["tp"], caps["cp"], caps["tp_rank"], caps["cp_rank"]) == (4, 2, rank % 4, rank // 4)
+    assert (caps["grid_cp"], caps["dp"]) == (1, 2)
+
+
+def test_dp2_splits_the_passes_and_matches_dp1(monkeypatch):
+    """Two replicas run the even and the odd passes; every rank ends with the outputs, metrics and
+    gradients of one replica running every pass."""
+    n = 3  # 6 passes: replica 0 runs 0, 2, 4; replica 1 runs 1, 3, 5
+    single = _engine(monkeypatch)
+    data = _batch(n, wv=single.actor.wv.detach(), wa=single.actor.wa.detach(), seed=5)
+    old = single.infer_batch(data)
+    data["old_log_probs"] = old["model_output"]["log_probs"].clone()
+    single.optimizer_zero_grad()
+    ref = single.forward_backward_batch(data, _loss_fn(), forward_only=False)
+    ref_grads = [p.grad.clone() for p in single.actor.parameters()]
+
+    fake = _FakeDP(2)
+    engines = _dp_engines(monkeypatch, fake)
+
+    def replica(engine):
+        def run():
+            mine = _batch(n, wv=engine.actor.wv.detach(), wa=engine.actor.wa.detach(), seed=5)
+            infer = engine.infer_batch(mine)
+            mine["old_log_probs"] = infer["model_output"]["log_probs"].clone()
+            engine.optimizer_zero_grad()
+            train = engine.forward_backward_batch(mine, _loss_fn(), forward_only=False)
+            return infer, train
+
+        return run
+
+    results = fake.run([replica(e) for e in engines])
+    steps = len(SDE_STEPS)
+    for r, (engine, (infer, train)) in enumerate(zip(engines, results, strict=True)):
+        # the training passes, split: replica r ran passes r, r + 2, ... only
+        assert engine.actor.ran == [p for p in range(n * steps) if p % 2 == r]
+        assert engine.actor.passes == len(engine.actor.ran)
+        assert torch.equal(infer["model_output"]["log_probs"], old["model_output"]["log_probs"])
+        for key in old["metrics"]:
+            assert infer["metrics"][key] == old["metrics"][key], key
+        assert train["loss"] == ref["loss"]
+        assert _plain(train["metrics"]) == _plain(ref["metrics"])
+        for got, want in zip(engine.actor.parameters(), ref_grads, strict=True):
+            assert torch.equal(got.grad, want)
+
+
+def test_dp2_refuses_a_pass_set_with_a_gap(monkeypatch):
+    fake = _FakeDP(2)
+    engines = _dp_engines(monkeypatch, fake)
+
+    def gather_lost(n, total):
+        return lambda engine: engine._gather_passes({p: ({}, (0, 0)) for p in range(n)}, total)
+
+    with pytest.raises(RuntimeError, match="ran passes"):
+        fake.run([lambda e=e: gather_lost(1, 3)(e) for e in engines])
