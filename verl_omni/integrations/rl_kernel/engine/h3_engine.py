@@ -4,9 +4,13 @@
 The engine drives RL-Kernel's ``H3GridActor`` (``h3-grid-train-v1``, RL-Kernel PR E) behind verl's
 ``BaseEngine`` interface, so the v1 sync trainer and ``ActorRolloutRefWorker`` run it unchanged:
 
-* **Topology.** ``make_grid(tp=4, cp=2)`` over the default process group: global rank
-  ``g = cp_rank * 4 + tp_rank``. Every rank holds this TP rank's weight shards of the transformer and
-  its LoRA shards; DP = 1, so every rank receives the whole batch and runs every micro-batch.
+* **Topology.** ``make_grid(tp, cp, dp=dp)`` over the default process group: global rank
+  ``g = dp_rank * tp * cp + cp_rank * tp + tp_rank`` (TP4 x CP2, or TP4 x DP2: two TP4 replicas).
+  Every rank holds this TP rank's weight shards of the transformer and its LoRA shards. To verl the
+  engine is DP = 1: every rank receives the whole batch. With ``dp > 1`` the replicas split its
+  passes (replica ``r`` runs passes ``r, r + dp, ...``), exchange each round's LoRA gradients and add
+  them in pass order (RL-Kernel ``H3GridActor.exchange``), so the gradients are the bytes one
+  replica running every pass would hold; every rank then gathers every pass's outputs.
 * **Model inputs and loss.** Inputs are built by the upstream MiniMax-H3 FlowGRPO adapter
   (``MiniMaxH3FlowGRPO.prepare_model_inputs``); the grid computes the velocity; the adapter's own
   ``forward_and_sample_previous_step`` turns it into ``log_probs`` / ``prev_sample_mean`` through the
@@ -139,7 +143,11 @@ class _GridVelocity:
 
 @EngineRegistry.register(model_type="diffusion_model", backend=[RL_KERNEL_H3_STRATEGY], device=["cuda"])
 class RLKernelH3Engine(BaseEngine):
-    """verl engine over RL-Kernel's ``H3GridActor`` (TP4 x CP2, DP = 1, LoRA only).
+    """verl engine over RL-Kernel's ``H3GridActor`` (TP4 x CP2 or TP4 x DP2, verl DP = 1, LoRA only).
+
+    **Engine-internal DP.** With ``dp > 1`` the split of the passes over the replicas is the engine's
+    (module doc); verl still sees DP = 1, and everything below holds unchanged: the loss scale, the
+    outputs and the metrics are those of one replica running every pass.
 
     **DP = 1 on 8 ranks.** ``get_data_parallel_rank()`` is 0 and ``get_data_parallel_size()`` is 1 on
     every rank, so the dispatcher gives every rank the whole batch and every rank runs the same
@@ -197,14 +205,16 @@ class RLKernelH3Engine(BaseEngine):
         self.checkpoint_config = checkpoint_config
         self.mode = None
 
-        self.tp, self.cp = engine_config.tp, engine_config.cp
+        self.tp, self.cp, self.dp = engine_config.tp, engine_config.cp, engine_config.dp
         self.rank, self.world_size = _rank_world()
-        if self.world_size != self.tp * self.cp:
+        size = self.tp * self.cp
+        if self.world_size != size * self.dp:
             raise ValueError(
-                f"rl_kernel_h3 engine runs tp={self.tp} x cp={self.cp} = {self.tp * self.cp} actor ranks with "
-                f"DP = 1; the default process group has {self.world_size} (DP > 1 is not supported)"
+                f"rl_kernel_h3 engine runs tp={self.tp} x cp={self.cp} x dp={self.dp} = {size * self.dp} actor "
+                f"ranks; the default process group has {self.world_size}"
             )
-        self.cp_rank, self.tp_rank = divmod(self.rank, self.tp)
+        self.dp_rank, in_grid = divmod(self.rank, size)
+        self.cp_rank, self.tp_rank = divmod(in_grid, self.tp)
         self.lora_scale = float(model_config.lora_alpha) / float(model_config.lora_rank)
         self.transformer_dir = _transformer_dir(model_config)
         self._adapter = self._resolve_adapter(model_config)
@@ -257,9 +267,13 @@ class RLKernelH3Engine(BaseEngine):
         torch.backends.cudnn.allow_tf32 = False
         self._device = torch.device(get_device_name(), get_device_id())
 
-        grid = h3_tp.make_grid(self.tp, self.cp, attention="h3_full", cp_mode=cfg.cp_mode)
-        if (grid.tp_rank, grid.cp_rank) != (self.tp_rank, self.cp_rank):
-            raise RuntimeError(f"grid rank ({grid.tp_rank}, {grid.cp_rank}) != ({self.tp_rank}, {self.cp_rank})")
+        grid_kw = {"dp": self.dp} if self.dp > 1 else {}  # dp=1: the call of RL-Kernel builds before DP
+        grid = h3_tp.make_grid(
+            self.tp, self.cp, attention=cfg.attention, cp_mode=cfg.cp_mode, lora_gemm=cfg.lora_gemm, **grid_kw
+        )
+        held = (grid.tp_rank, grid.cp_rank, getattr(grid, "dp_rank", 0))
+        if held != (self.tp_rank, self.cp_rank, self.dp_rank):
+            raise RuntimeError(f"grid rank {held} != ({self.tp_rank}, {self.cp_rank}, {self.dp_rank})")
         model = h3_sharded_load.load_sharded_model(self.transformer_dir, self.tp, grid.tp_rank, self._device)
         # No H3 module depends on train/eval mode (no dropout); eval keeps the call identical to the rollout's.
         model.eval()
@@ -463,10 +477,19 @@ class RLKernelH3Engine(BaseEngine):
         )
         return velocity, h3_pair_digest(mean_video, mean_audio)
 
-    def forward_step(self, micro_batch: TensorDict, loss_function, forward_only: bool, step: int, digests: bool = True):
+    def forward_step(
+        self,
+        micro_batch: TensorDict,
+        loss_function,
+        forward_only: bool,
+        step: int,
+        digests: bool = True,
+        pass_index: Optional[int] = None,
+    ):
         """One (micro-batch, SDE step) pass. In training the grid also runs the backward, adding each
         LoRA gradient into its parameter; the returned loss is detached (do not call ``backward``).
-        Returns ``(loss, output, (velocity_digest, mean_digest) or None)``."""
+        Returns ``(loss, output, (velocity_digest, mean_digest) or None)``. ``pass_index`` (``dp > 1``) is
+        this pass's place in the accumulation: its gradients wait for ``H3GridActor.exchange``."""
         model_inputs, negative_model_inputs = self.prepare_model_inputs(micro_batch=micro_batch, step=step)
         if negative_model_inputs is not None:
             raise NotImplementedError("rl_kernel_h3 engine does not run CFG (negative model inputs)")
@@ -505,7 +528,8 @@ class RLKernelH3Engine(BaseEngine):
         else:
             if loss_function is None:
                 raise ValueError("a training pass needs a loss function")
-            loss, _ = self.actor.forward_backward(grid_inputs, replay)
+            deferred = {} if pass_index is None else {"defer": pass_index}
+            loss, _ = self.actor.forward_backward(grid_inputs, replay, **deferred)
         output = {"model_output": held["model_output"], "loss": float(loss.detach().item()), "metrics": held["metrics"]}
         return loss.detach(), output, held.get("digests")
 
@@ -537,26 +561,53 @@ class RLKernelH3Engine(BaseEngine):
         # The train pass replays the rollout's policy only until this mini-batch's first optimizer step
         # changes the LoRA; the old-log-prob pass always does (the R/R gate).
         compare = has_digests and (forward_only or self._lora_version == self._exported_version)
-        mismatches = {"velocity": 0, "mean": 0}
-        compared = 0
-        output_lst = []
         for micro_batch in micro_batches:
             if len(micro_batch) != 1:
                 raise ValueError(f"rl_kernel_h3 engine needs micro-batches of 1, got {len(micro_batch)}")
-            micro_batch = micro_batch.to(self._device)
-            tu.assign_non_tensor(micro_batch, gradient_accumulation_steps=gradient_accumulation_steps)
-            meta_info_lst: dict[str, list] = {"model_output": [], "loss": [], "metrics": []}
-            for step in range(num_timesteps):
+        # The passes in upstream's order (micro-batch major); replica r runs r, r + dp, ... (dp = 1: all).
+        passes = [(i, step) for i in range(len(micro_batches)) for step in range(num_timesteps)]
+        results: dict[int, tuple[dict, tuple[int, int]]] = {}
+        on_device: tuple[int, Any] = (-1, None)
+        for first in range(0, len(passes), self.dp):
+            n = first + self.dp_rank
+            if n < len(passes):
+                i, step = passes[n]
+                if on_device[0] != i:
+                    moved = micro_batches[i].to(self._device)
+                    tu.assign_non_tensor(moved, gradient_accumulation_steps=gradient_accumulation_steps)
+                    on_device = (i, moved)
+                micro_batch = on_device[1]
                 _, meta_info, step_digests = self.forward_step(
-                    micro_batch, loss_function=loss_function, forward_only=forward_only, step=step, digests=compare
+                    micro_batch,
+                    loss_function=loss_function,
+                    forward_only=forward_only,
+                    step=step,
+                    digests=compare,
+                    pass_index=n if self.dp > 1 else None,
                 )
+                counts = (0, 0)
                 if compare:
                     velocity, mean = step_digests
-                    mismatches["velocity"] += count_mismatches(micro_batch[VELOCITY_DIGEST_FIELD][0, step], velocity)
-                    mismatches["mean"] += count_mismatches(micro_batch[MEAN_DIGEST_FIELD][0, step], mean)
-                    compared += 4  # two fields x two modalities, the unit count_mismatches counts in
+                    counts = (
+                        count_mismatches(micro_batch[VELOCITY_DIGEST_FIELD][0, step], velocity),
+                        count_mismatches(micro_batch[MEAN_DIGEST_FIELD][0, step], mean),
+                    )
                 if not forward_only and not return_model_output:
                     meta_info.pop("model_output", None)
+                results[n] = (meta_info, counts)
+            if self.dp > 1 and not forward_only:
+                self.actor.exchange()
+        if self.dp > 1:
+            results = self._gather_passes(results, len(passes))
+        mismatches = {"velocity": 0, "mean": 0}
+        compared = 4 * len(passes) if compare else 0  # two fields x two modalities, count_mismatches' unit
+        output_lst = []
+        for i in range(len(micro_batches)):
+            meta_info_lst: dict[str, list] = {"model_output": [], "loss": [], "metrics": []}
+            for step in range(num_timesteps):
+                meta_info, (velocity_bad, mean_bad) = results[i * num_timesteps + step]
+                mismatches["velocity"] += velocity_bad
+                mismatches["mean"] += mean_bad
                 for key, val in meta_info.items():
                     meta_info_lst[key].append(val)
             output_lst.append(meta_info_lst)
@@ -578,6 +629,27 @@ class RLKernelH3Engine(BaseEngine):
             else:
                 out["metrics"][tag + "digests_skipped"] = 4 * len(micro_batches) * num_timesteps
         return out
+
+    def _gather_passes(self, results: dict, total: int) -> dict:
+        """Every pass's ``(meta_info, mismatch counts)`` from the replica that ran it, on every rank
+        (over this rank's DP column; the replicas' outputs are replicated within each)."""
+        device = self._device
+
+        def move(obj, to):
+            if isinstance(obj, torch.Tensor):
+                return obj.detach().to(to)
+            if isinstance(obj, dict):
+                return {k: move(v, to) for k, v in obj.items()}
+            if isinstance(obj, list | tuple):
+                return type(obj)(move(v, to) for v in obj)
+            return obj
+
+        everyone: list[Any] = [None] * self.dp
+        dist.all_gather_object(everyone, move(results, "cpu"), group=self.grid.dp_group)
+        merged = {n: v for got in everyone for n, v in got.items()}
+        if sorted(merged) != list(range(total)):
+            raise RuntimeError(f"the DP replicas ran passes {sorted(merged)} of {total}")
+        return {n: move(v, device) for n, v in merged.items()}
 
     # --- optimizer ----------------------------------------------------------------------------
 
@@ -605,16 +677,21 @@ class RLKernelH3Engine(BaseEngine):
 
     def rl_kernel_capabilities(self) -> dict[str, Any]:
         """What the R/R sync hook needs to install and feed the rollout binding."""
+        # The sync hook pairs rollout replica k with actor CP group k: with DP, one group per
+        # (DP replica, CP rank), k = dp_rank * cp + cp_rank (the actor's export folder ``cp<k>/``).
         return {
             "contract": self.contract,
             "tp": self.tp,
-            "cp": self.cp,
+            "cp": self.cp * self.dp,
             "tp_rank": self.tp_rank,
-            "cp_rank": self.cp_rank,
+            "cp_rank": self.dp_rank * self.cp + self.cp_rank,
             "lora_scale": float(self.actor.scale),
             "strict_boundaries": bool(self.engine_config.strict_boundaries),
+            "attention": str(self.engine_config.attention),
+            "lora_gemm": str(self.engine_config.lora_gemm),
             "transformer_dir": self.transformer_dir,
             "refiner_lora": bool(self.engine_config.refiner_lora),
+            **({"grid_cp": self.cp, "dp": self.dp} if self.dp > 1 else {}),
         }
 
     def rl_kernel_export_lora(self, directory: str) -> dict[str, Any]:

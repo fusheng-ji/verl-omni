@@ -193,7 +193,15 @@ def test_two_syncs_bind_once_load_verify_and_prune(tmp_path):
         methods = [m for m, _ in replica.calls]
         assert methods == ["rlk_h3_extension_info", "rlk_h3_install", "rlk_h3_load_lora", "rlk_h3_load_lora"]
         install = replica.calls[1][1]
-        assert install == {"transformer_dir": TRANSFORMER_DIR, "strict_boundaries": False, "release_weights": True}
+        # the stub actor reports no attention and no lora_gemm (as before the options): the rollout
+        # gets #553's attention and the ieee LoRA products
+        assert install == {
+            "transformer_dir": TRANSFORMER_DIR,
+            "strict_boundaries": False,
+            "attention": "h3_full",
+            "lora_gemm": "ieee",
+            "release_weights": True,
+        }
         sources = [kw["source"] for m, kw in replica.calls if m == "rlk_h3_load_lora"]
         assert all(f"/cp{k}/rank{{rank}}.pt" in s for s in sources)
         assert [os.path.basename(os.path.dirname(os.path.dirname(s))) for s in sources] == [

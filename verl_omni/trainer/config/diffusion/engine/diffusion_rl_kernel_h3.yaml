@@ -17,10 +17,19 @@ tp: 4
 # Context-parallel size of the grid; one rollout replica per CP rank.
 cp: 2
 
+# Data-parallel replicas of the grid inside the engine (tp 4, cp 1, dp 2: two TP4 replicas split the passes; same bytes).
+dp: 1
+
 # How CP ranks split attention: ring or ulysses.
 cp_mode: ring
 
-# Shard residual-stream rows over the TP group; needs each CP rank's rows divisible by tp.
+# The grid's attention (the rollout runs the same): h3_full (#553) or fa4 (FlashAttention 4, deterministic; ulysses only).
+attention: h3_full
+
+# The LoRA products (the rollout runs the same): ieee (FP32 arithmetic) or fast (BF16-valued products on BF16 tensor cores; other bytes).
+lora_gemm: ieee
+
+# Shard residual-stream rows over the TP group: true needs each CP rank's rows divisible by tp; auto only where they are.
 sequence_parallel: false
 
 # Strict boundary modules (Hopper only); false runs them on Diffusers' code (B200).
