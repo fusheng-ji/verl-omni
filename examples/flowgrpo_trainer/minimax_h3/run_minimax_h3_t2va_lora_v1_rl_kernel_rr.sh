@@ -8,7 +8,8 @@
 #     Hydra group diffusion/model_engine=rl_kernel_h3; the recipe's actor.fsdp_config.* overrides are
 #     dropped (the engine refuses an FSDP engine config). The grid is ACTOR_TP x ACTOR_CP x ACTOR_DP:
 #     4 x 2 x 1 (default), 4 x 1 x 2, 2 x 1 x 4 or 1 x 1 x 8, all the same bytes;
-#   * rollout: vLLM-Omni replicas of the actor's TP size (8 / ACTOR_TP of them on 8 GPUs), request mode
+#   * rollout: vLLM-Omni replicas of the actor's TP size (8 / ACTOR_TP of them on 8 GPUs; with
+#     ACTOR_TP=1 also ROLLOUT_TP=2 or 4, fed with the actor replicas' cut of the LoRA), request mode
 #     (step_execution=False), enforce_eager, worker extension RLKernelH3OmniWorkerExtension (binds
 #     RL-Kernel's H3 DiT on the first weight sync). A TP1 replica keeps the worker process of the larger
 #     ones (ROLLOUT_EXECUTOR=mp; vLLM-Omni would run one GPU in the server process);
@@ -51,8 +52,11 @@ case "$ACTOR_TP x $ACTOR_CP x $ACTOR_DP" in
         exit 1
         ;;
 esac
-if ((NUM_GPUS != 8 || ROLLOUT_TP != ACTOR_TP)); then
-    echo "the R/R run takes 8 GPUs and rollout replicas of the actor's TP size ($ACTOR_TP)" >&2
+# Rollout replicas of the actor's TP size, or, for the TP1 x DP8 actor, of TP2 or TP4 (the actor replicas
+# hold the whole LoRA and export the rollout's cut): a TP1 replica (whole DiT and text encoder) does not
+# fit on a GPU next to a TP1 actor.
+if ((NUM_GPUS != 8)) || ((ROLLOUT_TP != ACTOR_TP && (ACTOR_TP != 1 || (ROLLOUT_TP != 2 && ROLLOUT_TP != 4)))); then
+    echo "the R/R run takes 8 GPUs and rollout replicas of the actor's TP size ($ACTOR_TP); TP1 x DP8 also takes ROLLOUT_TP=2 or 4" >&2
     exit 1
 fi
 # One GPU per replica: vLLM-Omni's default there is the in-process executor; keep the worker process.
@@ -133,6 +137,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.actor.rl_kernel_h3.tp=$ACTOR_TP \
     actor_rollout_ref.actor.rl_kernel_h3.cp=$ACTOR_CP \
     actor_rollout_ref.actor.rl_kernel_h3.dp=$ACTOR_DP \
+    actor_rollout_ref.actor.rl_kernel_h3.rollout_tp=$((ROLLOUT_TP == ACTOR_TP ? 0 : ROLLOUT_TP)) \
     actor_rollout_ref.actor.optim.lr=3e-4 \
     actor_rollout_ref.actor.optim.weight_decay=0.0001 \
     actor_rollout_ref.actor.ppo_mini_batch_size=$MINI_BATCH_PROMPTS \

@@ -256,6 +256,8 @@ class RLKernelH3Engine(BaseEngine):
             )
         self.dp_rank, in_grid = divmod(self.rank, size)
         self.cp_rank, self.tp_rank = divmod(in_grid, self.tp)
+        # The rollout replicas' TP size: the actor's, or a larger one fed by TP1 DP replicas (config.py).
+        self.rollout_tp = int(getattr(engine_config, "rollout_tp", 0) or self.tp)
         self.lora_scale = float(model_config.lora_alpha) / float(model_config.lora_rank)
         self.transformer_dir = _transformer_dir(model_config)
         self._adapter = self._resolve_adapter(model_config)
@@ -745,12 +747,18 @@ class RLKernelH3Engine(BaseEngine):
         """What the R/R sync hook needs to install and feed the rollout binding."""
         # The sync hook pairs rollout replica k with actor CP group k: with DP, one group per
         # (DP replica, CP rank), k = dp_rank * cp + cp_rank (the actor's export folder ``cp<k>/``).
+        # With rollout_tp != tp (TP1 DP replicas), the grid the hook sees is the rollout's: actor
+        # replica d is TP rank d % rollout_tp of rollout replica d // rollout_tp.
+        tp, replicas, tp_rank, replica = self.tp, self.cp * self.dp, self.tp_rank, self.dp_rank * self.cp + self.cp_rank
+        if self.rollout_tp != self.tp:
+            tp, replicas = self.rollout_tp, self.dp // self.rollout_tp
+            replica, tp_rank = divmod(self.dp_rank, self.rollout_tp)
         return {
             "contract": self.contract,
-            "tp": self.tp,
-            "cp": self.cp * self.dp,
-            "tp_rank": self.tp_rank,
-            "cp_rank": self.dp_rank * self.cp + self.cp_rank,
+            "tp": tp,
+            "cp": replicas,
+            "tp_rank": tp_rank,
+            "cp_rank": replica,
             "lora_scale": float(self.actor.scale),
             "strict_boundaries": bool(self.engine_config.strict_boundaries),
             "attention": str(self.engine_config.attention),
@@ -758,15 +766,18 @@ class RLKernelH3Engine(BaseEngine):
             "transformer_dir": self.transformer_dir,
             "refiner_lora": bool(self.engine_config.refiner_lora),
             **({"grid_cp": self.cp, "dp": self.dp} if self.dp > 1 else {}),
+            **({"actor_tp": self.tp} if self.rollout_tp != self.tp else {}),
         }
 
     def rl_kernel_export_lora(self, directory: str) -> dict[str, Any]:
         """Collective over all actor ranks: write ``<directory>/cp<c>/rank<t>.pt`` (``H3GridActor.export``,
-        which also checks that the CP replicas agree) and mark this LoRA version as the rollout's."""
+        which also checks that the CP replicas agree) and mark this LoRA version as the rollout's. With
+        ``rollout_tp`` the file is the cut of the rollout TP rank this actor replica shares a GPU with."""
         real = os.path.realpath(directory)
         if any(real == root or real.startswith(root + os.sep) for root in _FORBIDDEN_SYNC_ROOTS):
             raise ValueError(f"LoRA sync files go to shared storage or /dev/shm, never /tmp: {directory}")
-        out = self.actor.export(directory)
+        cut = {"rollout_tp": self.rollout_tp} if self.rollout_tp != self.tp else {}
+        out = self.actor.export(directory, **cut)
         self._exported_version = self._lora_version
         return {
             "rollout_source": out["rollout_source"],

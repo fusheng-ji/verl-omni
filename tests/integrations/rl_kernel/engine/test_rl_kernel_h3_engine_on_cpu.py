@@ -139,7 +139,8 @@ class FakeGridActor:
 
         return {name: tensor_digest(p.detach()) for name, p in zip(self.names, self.parameters(), strict=True)}
 
-    def export(self, directory):
+    def export(self, directory, **cut):
+        self.export_cut = cut
         folder = os.path.join(directory, f"cp{self.grid.cp_rank}")
         os.makedirs(folder, exist_ok=True)
         path = os.path.join(folder, f"rank{self.grid.tp_rank}.pt")
@@ -927,6 +928,36 @@ def test_dp_ranks_and_capabilities(monkeypatch, rank, tp):
     caps = engine.rl_kernel_capabilities()
     assert (caps["tp"], caps["cp"], caps["tp_rank"], caps["cp_rank"]) == (tp, dp, rank % tp, rank // tp)
     assert (caps["grid_cp"], caps["dp"]) == (1, dp)
+
+
+def test_rollout_tp_config_values():
+    assert RLKernelH3EngineConfig().rollout_tp == 0
+    assert RLKernelH3EngineConfig(rollout_tp=4).rollout_tp == 4  # the actor's own TP size
+    for rollout_tp in (1, 2, 4, 8):
+        assert RLKernelH3EngineConfig(tp=1, cp=1, dp=8, rollout_tp=rollout_tp).rollout_tp == rollout_tp
+    for bad in (dict(rollout_tp=2), dict(tp=2, cp=1, dp=4, rollout_tp=4), dict(tp=1, cp=1, dp=8, rollout_tp=3)):
+        with pytest.raises(ValueError, match="Invalid rollout_tp"):
+            RLKernelH3EngineConfig(**bad)
+
+
+@pytest.mark.parametrize("rollout_tp", [2, 4])
+@pytest.mark.parametrize("rank", [0, 3, 5, 7])
+def test_tp1_replicas_feed_rollout_replicas_of_a_larger_tp(monkeypatch, tmp_path, rank, rollout_tp):
+    """TP1 x DP8 actor, rollout replicas of TP 2 or 4: the hook sees the rollout's grid, and the export
+    asks the actor for the cut of the rollout TP rank on this GPU."""
+    config = _engine_config(tp=1, cp=1, dp=8, rollout_tp=rollout_tp)
+    engine = _engine(monkeypatch, rank=rank, engine_config=config)
+    assert (engine.tp_rank, engine.cp_rank, engine.dp_rank) == (0, 0, rank)
+    caps = engine.rl_kernel_capabilities()
+    want = (rollout_tp, 8 // rollout_tp, rank % rollout_tp, rank // rollout_tp)
+    assert (caps["tp"], caps["cp"], caps["tp_rank"], caps["cp_rank"]) == want
+    assert (caps["actor_tp"], caps["grid_cp"], caps["dp"]) == (1, 1, 8)
+    engine.rl_kernel_export_lora(str(tmp_path))
+    assert engine.actor.export_cut == {"rollout_tp": rollout_tp}
+    same = _engine(monkeypatch, rank=rank, engine_config=_engine_config(tp=1, cp=1, dp=8))
+    assert "actor_tp" not in same.rl_kernel_capabilities()
+    same.rl_kernel_export_lora(str(tmp_path))
+    assert same.actor.export_cut == {}
 
 
 def test_dp2_splits_the_passes_and_matches_dp1(monkeypatch):

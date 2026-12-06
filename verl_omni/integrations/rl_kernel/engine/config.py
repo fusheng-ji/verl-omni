@@ -27,7 +27,8 @@ RL_KERNEL_H3_STRATEGY = "rl_kernel_h3"
 
 # The run's topology (FORK-INTERFACE.md): 8 actor ranks as TP4 x CP2, or as DP replicas of a TP4, TP2 or
 # TP1 grid that split the passes (TP4 x DP2, TP2 x DP4, TP1 x DP8); one rollout replica, of the actor's
-# TP size, per (DP replica, CP rank). Every one gives the bytes of the single-GPU run. Keys are (tp, cp, dp).
+# TP size, per (DP replica, CP rank), or, for TP1 x DP8, rollout replicas of a larger TP size (rollout_tp).
+# Every one gives the bytes of the single-GPU run. Keys are (tp, cp, dp).
 SUPPORTED_GRIDS = {(4, 2, 1), (4, 1, 2), (2, 1, 4), (1, 1, 8)}
 
 
@@ -49,6 +50,12 @@ class RLKernelH3EngineConfig(EngineConfig):
     # Data-parallel replicas of the grid, internal to the engine (verl sees DP = 1): the replicas split the
     # passes and add their LoRA gradients in pass order, the bytes of one replica running every pass.
     dp: int = 1
+
+    # TP size of the rollout replicas when it is not the actor's (0: the actor's). Only DP replicas of a
+    # tp=1 grid hold every cut of the LoRA: rollout_tp consecutive replicas then feed one rollout replica,
+    # each the TP rank it shares a GPU with (a TP1 rollout replica holds the whole DiT and text encoder,
+    # which does not fit on a GPU next to a TP1 actor).
+    rollout_tp: int = 0
 
     # How the CP ranks split attention: "ring" or "ulysses" (both reproduce the single-GPU run bitwise).
     cp_mode: str = "ring"
@@ -92,6 +99,12 @@ class RLKernelH3EngineConfig(EngineConfig):
                 f"Invalid grid tp={self.tp} x cp={self.cp} x dp={self.dp}. Must be one of (tp, cp, dp) in "
                 f"{sorted(SUPPORTED_GRIDS)}"
             )
+        if self.rollout_tp not in (0, self.tp):
+            if self.tp != 1 or self.cp != 1 or self.rollout_tp < 1 or self.dp % self.rollout_tp:
+                raise ValueError(
+                    f"Invalid rollout_tp: {self.rollout_tp} for tp={self.tp} x cp={self.cp} x dp={self.dp}. Must be "
+                    "0 (the actor's TP size), or a divisor of dp on a tp=1, cp=1 grid"
+                )
         valid_cp_modes = {"ring", "ulysses"}
         if self.cp_mode not in valid_cp_modes:
             raise ValueError(f"Invalid cp_mode: {self.cp_mode}. Must be one of {sorted(valid_cp_modes)}")
