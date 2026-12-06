@@ -59,6 +59,33 @@ def test_model_engine_group_builds_rl_kernel_h3_actor():
     assert isinstance(ref, RLKernelH3DiffusionActorConfig) and ref.engine.forward_only is True
 
 
+def test_the_launcher_overrides_of_every_layout_compose():
+    """The overrides run_minimax_h3_t2va_lora_v1_rl_kernel_rr.sh passes for a layout (plain keys, no ``+``)
+    must exist in the engine yaml: here the TP1 x DP8 actor with rollout replicas of TP2."""
+    engine = "actor_rollout_ref.actor.rl_kernel_h3"
+    cfg = _compose(
+        "diffusion/model_engine=rl_kernel_h3",
+        "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1",
+        f"{engine}.tp=1",
+        f"{engine}.cp=1",
+        f"{engine}.dp=8",
+        f"{engine}.rollout_tp=2",
+    )
+    actor = omega_conf_to_dataclass(cfg.actor_rollout_ref.actor)
+    assert (actor.engine.tp, actor.engine.cp, actor.engine.dp, actor.engine.rollout_tp) == (1, 1, 8, 2)
+    assert _compose("diffusion/model_engine=rl_kernel_h3").actor_rollout_ref.actor.rl_kernel_h3.rollout_tp == 0
+
+
+def test_the_engine_yaml_declares_every_option_the_launcher_sets():
+    launcher = REPO / "examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1_rl_kernel_rr.sh"
+    keys = set(_compose("diffusion/model_engine=rl_kernel_h3").actor_rollout_ref.actor.rl_kernel_h3)
+    for line in launcher.read_text().splitlines():
+        line = line.strip()
+        if line.startswith("actor_rollout_ref.actor.rl_kernel_h3."):
+            key = line.split("=", 1)[0].rsplit(".", 1)[1]
+            assert key in keys, f"the launcher sets rl_kernel_h3.{key}, which the engine yaml does not declare"
+
+
 def test_default_model_engine_is_unchanged():
     cfg = _compose()
     assert cfg.model_engine == "dp_diffusion"

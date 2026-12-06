@@ -21,6 +21,10 @@ cp: 2
 # tp 4 x dp 2, tp 2 x dp 4 or tp 1 x dp 8.
 dp: 1
 
+# TP size of the rollout replicas when it is not the actor's (0: the actor's). Only with tp 1 x dp 8: 2 or 4
+# (a TP1 rollout replica does not fit on a GPU next to a TP1 actor); the actor exports the rollout's cut.
+rollout_tp: 0
+
 # How CP ranks split attention: ring or ulysses.
 cp_mode: ring
 
