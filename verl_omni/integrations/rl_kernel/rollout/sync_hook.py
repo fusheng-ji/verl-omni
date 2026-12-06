@@ -381,6 +381,9 @@ async def rl_kernel_h3_update_weights(
     timings["total"] = time.perf_counter() - start
     worker._rlk_h3_last_sync = {"version": version, "dir": version_dir, "timings": timings}
     logger.info("RL-Kernel H3 LoRA sync %s (cp %s, tp %s): %s", version, cp_rank, tp_rank, timings)
+    if os.environ.get("RL_KERNEL_H3_PHASE_TIMES") == "1" and tp_rank == 0:  # with the engine's phase times
+        phases = " ".join(f"{name}={seconds:.3f}" for name, seconds in timings.items())
+        print(f"rlk_h3_phase_s sync cp{cp_rank} {version} {phases}", flush=True)
 
 
 def _prune_versions(run_dir: str, *, keep: str) -> None:
