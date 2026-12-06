@@ -31,6 +31,7 @@ import logging
 import math
 import os
 import shutil
+import time
 from typing import Any, Callable, Optional
 
 import torch
@@ -121,6 +122,44 @@ def _transformer_dir(model_config) -> str:
     if config_path:
         return str(config_path)
     return os.path.join(str(model_config.local_path), getattr(model_config, "transformer_subfolder", "transformer"))
+
+
+class _PhaseTimes:
+    """Opt-in wall times of the engine's phases (``RL_KERNEL_H3_PHASE_TIMES=1``), printed per call.
+
+    Each mark waits for the device, so a phase's time is its own; that costs a little throughput, so
+    it is off unless asked for. Off, every method returns at once.
+    """
+
+    def __init__(self):
+        self.on = os.environ.get("RL_KERNEL_H3_PHASE_TIMES", "0") == "1"
+        self.device: Optional[torch.device] = None
+        self.totals: dict[str, float] = {}
+        self._last = 0.0
+
+    def _now(self) -> float:
+        if self.device is not None and self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        return time.perf_counter()
+
+    def start(self) -> None:
+        if self.on:
+            self._last = self._now()
+
+    def mark(self, name: str) -> None:
+        """The time since the last ``start`` or ``mark`` goes to ``name``."""
+        if self.on:
+            now = self._now()
+            self.totals[name] = self.totals.get(name, 0.0) + now - self._last
+            self._last = now
+
+    def report(self, tag: str, rank: str, show: bool = True, **counts: int) -> None:
+        """Print and reset the totals (``show=False``: reset only, e.g. on all but one TP rank)."""
+        if self.on and show:
+            times = " ".join(f"{k}={v:.3f}" for k, v in self.totals.items())
+            extra = " ".join(f"{k}={v}" for k, v in counts.items())
+            print(f"rlk_h3_phase_s {tag} {rank} {extra} total={sum(self.totals.values()):.3f} {times}", flush=True)
+        self.totals = {}
 
 
 class _GridVelocity:
@@ -232,6 +271,7 @@ class RLKernelH3Engine(BaseEngine):
         self._exported_version: Optional[int] = None
         self._saved_checkpoints: list[str] = []
         self._transition_checked = False
+        self._phases = _PhaseTimes()
 
     @staticmethod
     def _resolve_adapter(model_config):
@@ -266,6 +306,7 @@ class RLKernelH3Engine(BaseEngine):
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
         self._device = torch.device(get_device_name(), get_device_id())
+        self._phases.device = self._device
 
         grid_kw = {"dp": self.dp} if self.dp > 1 else {}  # dp=1: the call of RL-Kernel builds before DP
         grid = h3_tp.make_grid(
@@ -495,8 +536,11 @@ class RLKernelH3Engine(BaseEngine):
             raise NotImplementedError("rl_kernel_h3 engine does not run CFG (negative model inputs)")
         grid_inputs = self._grid_inputs(model_inputs)
         held: dict[str, Any] = {}
+        phases = self._phases
+        phases.mark("inputs")
 
         def replay(video: torch.Tensor, audio: torch.Tensor) -> torch.Tensor:
+            phases.mark("model_forward")
             raw = self._adapter.forward_and_sample_previous_step(
                 _GridVelocity(video, audio, grid_inputs["hidden_states"]),
                 self.scheduler,
@@ -519,6 +563,7 @@ class RLKernelH3Engine(BaseEngine):
                 k: v.detach() if isinstance(v, torch.Tensor) else v for k, v in model_output.items()
             }
             held["metrics"] = metrics
+            phases.mark("replay_loss")
             return loss
 
         if forward_only:
@@ -530,6 +575,7 @@ class RLKernelH3Engine(BaseEngine):
                 raise ValueError("a training pass needs a loss function")
             deferred = {} if pass_index is None else {"defer": pass_index}
             loss, _ = self.actor.forward_backward(grid_inputs, replay, **deferred)
+            phases.mark("model_backward")
         output = {"model_output": held["model_output"], "loss": float(loss.detach().item()), "metrics": held["metrics"]}
         return loss.detach(), output, held.get("digests")
 
@@ -549,6 +595,8 @@ class RLKernelH3Engine(BaseEngine):
                 f"the batch lacks the rollout's {VELOCITY_DIGEST_FIELD} / {MEAN_DIGEST_FIELD} fields (R/R replay gate)"
             )
         self._check_transition()
+        phases = self._phases
+        phases.start()
 
         num_timesteps = int(data["all_timesteps"].shape[1])
         return_model_output = tu.get_non_tensor_data(data, "return_model_output", default=False)
@@ -568,6 +616,7 @@ class RLKernelH3Engine(BaseEngine):
         passes = [(i, step) for i in range(len(micro_batches)) for step in range(num_timesteps)]
         results: dict[int, tuple[dict, tuple[int, int]]] = {}
         on_device: tuple[int, Any] = (-1, None)
+        phases.mark("micro_batches")
         for first in range(0, len(passes), self.dp):
             n = first + self.dp_rank
             if n < len(passes):
@@ -576,6 +625,7 @@ class RLKernelH3Engine(BaseEngine):
                     moved = micro_batches[i].to(self._device)
                     tu.assign_non_tensor(moved, gradient_accumulation_steps=gradient_accumulation_steps)
                     on_device = (i, moved)
+                    phases.mark("to_device")
                 micro_batch = on_device[1]
                 _, meta_info, step_digests = self.forward_step(
                     micro_batch,
@@ -595,10 +645,13 @@ class RLKernelH3Engine(BaseEngine):
                 if not forward_only and not return_model_output:
                     meta_info.pop("model_output", None)
                 results[n] = (meta_info, counts)
+                phases.mark("output_and_compare")
             if self.dp > 1 and not forward_only:
                 self.actor.exchange()
+                phases.mark("exchange")
         if self.dp > 1:
             results = self._gather_passes(results, len(passes))
+            phases.mark("gather_passes")
         mismatches = {"velocity": 0, "mean": 0}
         compared = 4 * len(passes) if compare else 0  # two fields x two modalities, count_mismatches' unit
         output_lst = []
@@ -628,6 +681,8 @@ class RLKernelH3Engine(BaseEngine):
                     )
             else:
                 out["metrics"][tag + "digests_skipped"] = 4 * len(micro_batches) * num_timesteps
+        phases.mark("postprocess")
+        phases.report("forward" if forward_only else "train", self._rank_label(), self.tp_rank == 0, passes=len(passes))
         return out
 
     def _gather_passes(self, results: dict, total: int) -> dict:
@@ -659,15 +714,24 @@ class RLKernelH3Engine(BaseEngine):
 
     def optimizer_step(self) -> float:
         """``finish_grads`` -> exact clip to ``clip_grad`` -> AdamW step if the norm is finite."""
+        phases = self._phases
+        phases.start()
         self.actor.finish_grads()
+        phases.mark("finish_grads")
         grad_norm = float(self.actor.clip_grad_norm_(self.optimizer_config.clip_grad))
+        phases.mark("clip")
         if math.isfinite(grad_norm):
             self.optimizer.step()
             self._lora_version += 1
         else:
             logger.warning("grad_norm is not finite: %s; skipping this optimizer step.", grad_norm)
             self.actor.zero_grad()
+        phases.mark("adamw")
+        phases.report("optimizer", self._rank_label(), self.tp_rank == 0)
         return grad_norm
+
+    def _rank_label(self) -> str:
+        return f"dp{self.dp_rank}.cp{self.cp_rank}.tp{self.tp_rank}"
 
     def lr_scheduler_step(self):
         self.lr_scheduler.step()
