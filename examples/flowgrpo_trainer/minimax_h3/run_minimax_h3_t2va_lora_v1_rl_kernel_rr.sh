@@ -4,11 +4,14 @@
 # Modelled on run_minimax_h3_t2va_lora_v1.sh (V1 sync trainer). Differences, all on purpose:
 #   * RL_KERNEL_H3_MODE=strict: strict H3 transition in the actor and rollout processes, per-SDE-step
 #     velocity / prev_sample_mean digests on the rollout, RL-Kernel LoRA sync (sync_hook.py);
-#   * actor engine rl_kernel_h3 (RL-Kernel H3 grid, TP4 x CP2 over the 8 actor ranks, DP = 1), selected
-#     with the Hydra group diffusion/model_engine=rl_kernel_h3; the recipe's actor.fsdp_config.* overrides
-#     are dropped (the engine refuses an FSDP engine config);
-#   * rollout: vLLM-Omni TP4 -> 2 replicas on 8 GPUs, request mode (step_execution=False), enforce_eager,
-#     worker extension RLKernelH3OmniWorkerExtension (binds RL-Kernel's H3 DiT on the first weight sync);
+#   * actor engine rl_kernel_h3 (RL-Kernel H3 grid over the 8 actor ranks, verl DP = 1), selected with the
+#     Hydra group diffusion/model_engine=rl_kernel_h3; the recipe's actor.fsdp_config.* overrides are
+#     dropped (the engine refuses an FSDP engine config). The grid is ACTOR_TP x ACTOR_CP x ACTOR_DP:
+#     4 x 2 x 1 (default), 4 x 1 x 2, 2 x 1 x 4 or 1 x 1 x 8, all the same bytes;
+#   * rollout: vLLM-Omni replicas of the actor's TP size (8 / ACTOR_TP of them on 8 GPUs), request mode
+#     (step_execution=False), enforce_eager, worker extension RLKernelH3OmniWorkerExtension (binds
+#     RL-Kernel's H3 DiT on the first weight sync). A TP1 replica keeps the worker process of the larger
+#     ones (ROLLOUT_EXECUTOR=mp; vLLM-Omni would run one GPU in the server process);
 #   * G6 workload: 256x384, 121 frames, 10 inference steps, SDE window 3 in [0, 8], 4 prompts x n=4,
 #     mini-batch 2 prompts (2 optimizer steps per training step), 8 training steps; validation off.
 # Rewards (CLAP + ImageBind, weighted sum) and seeds (data 42, rollout 42, SDE window 42) are the recipe's.
@@ -37,10 +40,26 @@ CLAP_MODEL_PATH=${CLAP_MODEL_PATH:-laion/larger_clap_general}
 IMAGEBIND_MODEL_PATH=${IMAGEBIND_MODEL_PATH:?set IMAGEBIND_MODEL_PATH to imagebind_huge.pth}
 ACTOR_CONFIG_PATH=${ACTOR_CONFIG_PATH:-$(dirname "$MODEL_PATH")/transformer}
 NUM_GPUS=${NUM_GPUS:-8}
-ROLLOUT_TP=${ROLLOUT_TP:-4}
-if ((NUM_GPUS != 8 || ROLLOUT_TP != 4)); then
-    echo "the R/R grid is fixed: 8 GPUs, rollout TP4 (2 replicas), actor TP4 x CP2" >&2
+ACTOR_TP=${ACTOR_TP:-${ROLLOUT_TP:-4}}
+ACTOR_DP=${ACTOR_DP:-$((ACTOR_TP == 4 ? 1 : NUM_GPUS / ACTOR_TP))}
+ACTOR_CP=${ACTOR_CP:-$((NUM_GPUS / (ACTOR_TP * ACTOR_DP)))}
+ROLLOUT_TP=${ROLLOUT_TP:-$ACTOR_TP}
+case "$ACTOR_TP x $ACTOR_CP x $ACTOR_DP" in
+    "4 x 2 x 1" | "4 x 1 x 2" | "2 x 1 x 4" | "1 x 1 x 8") ;;
+    *)
+        echo "the actor grid TP$ACTOR_TP x CP$ACTOR_CP x DP$ACTOR_DP is not one of 4x2x1, 4x1x2, 2x1x4, 1x1x8" >&2
+        exit 1
+        ;;
+esac
+if ((NUM_GPUS != 8 || ROLLOUT_TP != ACTOR_TP)); then
+    echo "the R/R run takes 8 GPUs and rollout replicas of the actor's TP size ($ACTOR_TP)" >&2
     exit 1
+fi
+# One GPU per replica: vLLM-Omni's default there is the in-process executor; keep the worker process.
+ROLLOUT_EXECUTOR=${ROLLOUT_EXECUTOR:-$([[ $ROLLOUT_TP == 1 ]] && echo mp)}
+rollout_executor=()
+if [[ -n "$ROLLOUT_EXECUTOR" ]]; then
+    rollout_executor=("+actor_rollout_ref.rollout.engine_kwargs.vllm_omni.distributed_executor_backend=$ROLLOUT_EXECUTOR")
 fi
 TEXT_ENCODER_TP=${TEXT_ENCODER_TP:-$ROLLOUT_TP}
 # The recipe's FA3 pair needs Hopper (vLLM-Omni refuses FLASH_ATTN_3_HUB off cc 9.x); on B200 (cc 10.0)
@@ -111,6 +130,9 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.model.target_modules="$h3_lora_targets" \
     actor_rollout_ref.model.fsdp_layer_prefixes="['transformer_blocks.','token_refiner.refiner_blocks.']" \
     actor_rollout_ref.actor.strategy=rl_kernel_h3 \
+    actor_rollout_ref.actor.rl_kernel_h3.tp=$ACTOR_TP \
+    actor_rollout_ref.actor.rl_kernel_h3.cp=$ACTOR_CP \
+    actor_rollout_ref.actor.rl_kernel_h3.dp=$ACTOR_DP \
     actor_rollout_ref.actor.optim.lr=3e-4 \
     actor_rollout_ref.actor.optim.weight_decay=0.0001 \
     actor_rollout_ref.actor.ppo_mini_batch_size=$MINI_BATCH_PROMPTS \
@@ -124,6 +146,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.rollout.enforce_eager=True \
     actor_rollout_ref.rollout.step_execution=False \
     +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.worker_extension_cls=$rlk_extension \
+    "${rollout_executor[@]}" \
     actor_rollout_ref.rollout.n=$ROLLOUT_N \
     actor_rollout_ref.rollout.seed=42 \
     actor_rollout_ref.rollout.agent.num_workers=$((NUM_GPUS / ROLLOUT_TP)) \

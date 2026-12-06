@@ -25,9 +25,10 @@ __all__ = [
 
 RL_KERNEL_H3_STRATEGY = "rl_kernel_h3"
 
-# The run's topology (FORK-INTERFACE.md): 8 actor ranks as TP4 x CP2, or TP4 x DP2 (two TP4 replicas that
-# split the passes); one rollout replica per (DP replica, CP rank). Keys are (tp, cp, dp).
-SUPPORTED_GRIDS = {(4, 2, 1), (4, 1, 2)}
+# The run's topology (FORK-INTERFACE.md): 8 actor ranks as TP4 x CP2, or as DP replicas of a TP4, TP2 or
+# TP1 grid that split the passes (TP4 x DP2, TP2 x DP4, TP1 x DP8); one rollout replica, of the actor's
+# TP size, per (DP replica, CP rank). Every one gives the bytes of the single-GPU run. Keys are (tp, cp, dp).
+SUPPORTED_GRIDS = {(4, 2, 1), (4, 1, 2), (2, 1, 4), (1, 1, 8)}
 
 
 @dataclass

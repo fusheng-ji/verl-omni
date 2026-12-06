@@ -909,20 +909,24 @@ def _plain(metrics):
 
 def test_dp_config_values():
     assert RLKernelH3EngineConfig(cp=1, dp=2).dp == 2
-    for bad in (dict(cp=2, dp=2), dict(cp=1, dp=1), dict(cp=1, dp=4)):
+    assert RLKernelH3EngineConfig(tp=2, cp=1, dp=4).dp == 4
+    assert RLKernelH3EngineConfig(tp=1, cp=1, dp=8).dp == 8
+    for bad in (dict(cp=2, dp=2), dict(cp=1, dp=1), dict(cp=1, dp=4), dict(tp=2, cp=2, dp=2), dict(tp=1, cp=1, dp=4)):
         with pytest.raises(ValueError, match="Invalid grid"):
             RLKernelH3EngineConfig(**bad)
 
 
+@pytest.mark.parametrize("tp", [4, 2, 1])
 @pytest.mark.parametrize("rank", [0, 3, 4, 7])
-def test_dp_ranks_and_capabilities(monkeypatch, rank):
-    """Rollout replica k <-> actor DP replica k: the sync hook sees a TP4 x 2 grid of replicas."""
-    engine = _engine(monkeypatch, rank=rank, engine_config=_engine_config(cp=1, dp=2))
-    assert (engine.tp_rank, engine.cp_rank, engine.dp_rank) == (rank % 4, 0, rank // 4)
+def test_dp_ranks_and_capabilities(monkeypatch, rank, tp):
+    """Rollout replica k <-> actor DP replica k: the sync hook sees a grid of 8 / tp replicas of TP size tp."""
+    dp = 8 // tp
+    engine = _engine(monkeypatch, rank=rank, engine_config=_engine_config(tp=tp, cp=1, dp=dp))
+    assert (engine.tp_rank, engine.cp_rank, engine.dp_rank) == (rank % tp, 0, rank // tp)
     assert engine.get_data_parallel_size() == 1  # verl sees one replica: every rank gets the whole batch
     caps = engine.rl_kernel_capabilities()
-    assert (caps["tp"], caps["cp"], caps["tp_rank"], caps["cp_rank"]) == (4, 2, rank % 4, rank // 4)
-    assert (caps["grid_cp"], caps["dp"]) == (1, 2)
+    assert (caps["tp"], caps["cp"], caps["tp_rank"], caps["cp_rank"]) == (tp, dp, rank % tp, rank // tp)
+    assert (caps["grid_cp"], caps["dp"]) == (1, dp)
 
 
 def test_dp2_splits_the_passes_and_matches_dp1(monkeypatch):

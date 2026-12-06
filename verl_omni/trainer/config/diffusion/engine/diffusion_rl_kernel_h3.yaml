@@ -17,7 +17,8 @@ tp: 4
 # Context-parallel size of the grid; one rollout replica per CP rank.
 cp: 2
 
-# Data-parallel replicas of the grid inside the engine (tp 4, cp 1, dp 2: two TP4 replicas split the passes; same bytes).
+# Data-parallel replicas of the grid inside the engine, which split the passes (same bytes): with cp 1,
+# tp 4 x dp 2, tp 2 x dp 4 or tp 1 x dp 8.
 dp: 1
 
 # How CP ranks split attention: ring or ulysses.

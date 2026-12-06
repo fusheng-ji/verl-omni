@@ -5,12 +5,14 @@ The engine drives RL-Kernel's ``H3GridActor`` (``h3-grid-train-v1``, RL-Kernel P
 ``BaseEngine`` interface, so the v1 sync trainer and ``ActorRolloutRefWorker`` run it unchanged:
 
 * **Topology.** ``make_grid(tp, cp, dp=dp)`` over the default process group: global rank
-  ``g = dp_rank * tp * cp + cp_rank * tp + tp_rank`` (TP4 x CP2, or TP4 x DP2: two TP4 replicas).
+  ``g = dp_rank * tp * cp + cp_rank * tp + tp_rank`` (TP4 x CP2, or DP replicas of one grid: TP4 x DP2,
+  TP2 x DP4, TP1 x DP8).
   Every rank holds this TP rank's weight shards of the transformer and its LoRA shards. To verl the
   engine is DP = 1: every rank receives the whole batch. With ``dp > 1`` the replicas split its
-  passes (replica ``r`` runs passes ``r, r + dp, ...``), exchange each round's LoRA gradients and add
-  them in pass order (RL-Kernel ``H3GridActor.exchange``), so the gradients are the bytes one
-  replica running every pass would hold; every rank then gathers every pass's outputs.
+  passes (replica ``r`` runs passes ``r, r + dp, ...``) and add each round's LoRA gradients in pass
+  order (RL-Kernel ``H3GridActor.exchange``; ``finish_grads`` hands every replica the sum), so the
+  gradients are the bytes one replica running every pass would hold; every rank then gathers every
+  pass's outputs.
 * **Model inputs and loss.** Inputs are built by the upstream MiniMax-H3 FlowGRPO adapter
   (``MiniMaxH3FlowGRPO.prepare_model_inputs``); the grid computes the velocity; the adapter's own
   ``forward_and_sample_previous_step`` turns it into ``log_probs`` / ``prev_sample_mean`` through the
@@ -182,7 +184,7 @@ class _GridVelocity:
 
 @EngineRegistry.register(model_type="diffusion_model", backend=[RL_KERNEL_H3_STRATEGY], device=["cuda"])
 class RLKernelH3Engine(BaseEngine):
-    """verl engine over RL-Kernel's ``H3GridActor`` (TP4 x CP2 or TP4 x DP2, verl DP = 1, LoRA only).
+    """verl engine over RL-Kernel's ``H3GridActor`` (TP x CP x DP on 8 ranks, verl DP = 1, LoRA only).
 
     **Engine-internal DP.** With ``dp > 1`` the split of the passes over the replicas is the engine's
     (module doc); verl still sees DP = 1, and everything below holds unchanged: the loss scale, the
