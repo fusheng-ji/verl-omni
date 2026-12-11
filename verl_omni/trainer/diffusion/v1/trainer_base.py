@@ -1592,6 +1592,16 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         old_log_prob = DataProto.from_tensordict(tu.get_tensordict(old_log_prob_dict))
         if (mfu := tu.get(output, "metrics").pop("mfu", None)) is not None:
             old_log_prob.meta_info["metrics"] = {"perf/mfu/actor_infer": mfu}
+        # [rl-kernel/h3-image fork] Keep the rl_kernel_h3_image engine's replay-vs-rollout digest counts
+        # (rollout_corr/rlk_*, verl_omni/integrations/rl_kernel_h3_image/common.py) as step metrics, and the
+        # R/R gate: every (sample, SDE step) compared, no input, velocity or mean digest differs.
+        rlk_metrics = {k: v for k, v in tu.get(output, "metrics").items() if k.startswith("rollout_corr/rlk_")}
+        if rlk_metrics:
+            rlk_metrics = {k: (v[0] if isinstance(v, list) and len(v) == 1 else v) for k, v in rlk_metrics.items()}
+            compared = rlk_metrics.get("rollout_corr/rlk_digests_compared", 0)
+            bad = sum(rlk_metrics.get(f"rollout_corr/rlk_{f}_mismatch", 1) for f in ("input", "velocity", "mean"))
+            rlk_metrics["rollout_corr/rr_gate_pass"] = float(compared > 0 and bad == 0)
+            old_log_prob.meta_info.setdefault("metrics", {}).update(rlk_metrics)
         return old_log_prob
 
     @SkipManager.annotate(role="ref_log_prob")

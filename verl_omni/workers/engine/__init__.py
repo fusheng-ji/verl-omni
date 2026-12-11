@@ -33,6 +33,10 @@ except ImportError:
     OmniVeOmniEngine = None
     VeOmniDiffusionEngine = None
 
+# [rl-kernel/h3-image fork] Register the RL-Kernel H3-Image grid actor engine (backend "rl_kernel_h3_image").
+# RL-Kernel itself is imported lazily by the engine's initialize(), so this import needs no RL-Kernel.
+from verl_omni.integrations.rl_kernel_h3_image.engine import RLKernelH3ImageEngine  # noqa: F401, E402
+
 __all__ = [
     "PPODiffusersFSDPEngine",
     "DPODiffusersFSDPEngine",

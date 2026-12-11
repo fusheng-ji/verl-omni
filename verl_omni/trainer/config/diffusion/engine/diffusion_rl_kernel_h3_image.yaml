@@ -1,0 +1,36 @@
+# [rl-kernel/h3-image fork] RL-Kernel H3-Image TP grid engine config (verl_omni/integrations/rl_kernel_h3_image/config.py).
+# Target class for this configuration
+_target_: verl_omni.integrations.rl_kernel_h3_image.config.RLKernelH3ImageEngineConfig
+
+# The backend strategy registered in EngineRegistry.
+strategy: rl_kernel_h3_image
+
+# Offload is not supported by the grid engine.
+param_offload: false
+
+# Offload is not supported by the grid engine.
+optimizer_offload: false
+
+# Tensor-parallel size of the actor grid; 0 takes every actor rank (the default process group).
+tp: 0
+
+# The grid's attention (the rollout runs the same): h3_full (#553) or fa4 (FlashAttention 4, deterministic).
+attention: fa4
+
+# The LoRA products (the rollout runs the same): ieee (FP32 arithmetic) or fast (BF16 tensor cores; other bytes).
+lora_gemm: ieee
+
+# Longest packed sequence (rows) a grid collective must hold; sizes the grid's buffers.
+max_rows: 4096
+
+# Seed of RL-Kernel's own LoRA A draw (B = 0); not peft's RNG stream.
+lora_seed: 0
+
+# Fail a replay whose batch lacks the rollout's rlk_h3i_* digest fields.
+require_rollout_digests: true
+
+# Refuse to build unless RL_KERNEL_H3_IMAGE_MODE=strict.
+require_strict_mode: true
+
+# Whether this engine is forward only (not supported).
+forward_only: false

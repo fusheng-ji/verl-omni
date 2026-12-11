@@ -1,0 +1,3 @@
+# @package _global_
+# [rl-kernel/h3-image fork] RL-Kernel H3-Image TP grid actor engine (TP over all actor ranks, verl DP = 1); see verl_omni/integrations/rl_kernel_h3_image.
+model_engine: rl_kernel_h3_image

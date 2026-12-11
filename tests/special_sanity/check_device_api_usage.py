@@ -34,6 +34,8 @@ CUDA_KEYWORD_CHECK_WHITELIST = [
     "verl_omni/utils/diffusion_attention.py",  # CUDA-only by design: FA3 capability probe
     "verl_omni/utils/reward_score/hpsv3_reward.py",  # TODO: port to verl.utils.device
     "verl_omni/utils/reward_score/pickscore_reward.py",  # TODO: port to verl.utils.device
+    # [rl-kernel/h3-image fork] CUDA-only by design: RL-Kernel's CUDA kernels (rl_engine.backends.cuda)
+    "verl_omni/integrations/rl_kernel_h3_image",
 ]
 
 # directory or file path must contain keyword "nccl"

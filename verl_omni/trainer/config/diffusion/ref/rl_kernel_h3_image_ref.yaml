@@ -1,0 +1,31 @@
+# [rl-kernel/h3-image fork] Reference config for diffusion/model_engine=rl_kernel_h3_image. The grid engine has
+# no reference policy (it refuses forward_only); this file exists so the defaults list resolves.
+# defaults specify the default config from each component
+defaults:
+
+  # diffusion ref config, inheriting from trainer/config/diffusion/ref/diffusion_ref.yaml
+  - diffusion_ref
+
+  # RL-Kernel H3-Image engine config
+  - ../engine@rl_kernel_h3_image: diffusion_rl_kernel_h3_image
+
+  # RL-Kernel H3-Image optimizer config
+  - ../../optim@optim: rl_kernel_h3_image
+
+  # per-role profiler config, inheriting from trainer/config/profiler/profiler.yaml
+  - ../../profiler@profiler: profiler
+
+  # load the reference default config, then apply the fields in the current yaml
+  - _self_
+
+# Target class for this configuration
+_target_: verl_omni.integrations.rl_kernel_h3_image.config.RLKernelH3ImageDiffusionActorConfig
+
+# Training strategy.
+strategy: rl_kernel_h3_image
+
+# RL-Kernel H3-Image engine config
+rl_kernel_h3_image:
+
+  # ref model is forward only (refused by the engine if ever built)
+  forward_only: true
