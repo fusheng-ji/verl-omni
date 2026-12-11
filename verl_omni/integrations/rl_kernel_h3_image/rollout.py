@@ -40,6 +40,19 @@ EXTENSION_QUALNAME = "verl_omni.integrations.rl_kernel_h3_image.rollout.RLKernel
 KEEP_REQUESTS = 64  # step records kept per worker for the report (older ones are dropped)
 
 
+def _mem() -> dict[str, float]:
+    """This process's allocator view and the device's free memory, GiB."""
+
+    dev = get_torch_device()
+    free, total = dev.mem_get_info()
+    return {
+        "allocated_gib": round(dev.memory_allocated() / 2**30, 2),
+        "reserved_gib": round(dev.memory_reserved() / 2**30, 2),
+        "device_free_gib": round(free / 2**30, 2),
+        "device_total_gib": round(total / 2**30, 2),
+    }
+
+
 def _binding_class():
     from rl_engine.integrations.engines.rollout.vllm import h3_image_omni as io
     from rl_engine.validation.models import h3_image_trajectory as ht
@@ -325,10 +338,13 @@ class RLKernelH3ImageOmniWorkerExtension(vLLMOmniColocateWorkerExtension):
             transformer = pipeline.transformer
             held["fused"] = io._fused_heads(transformer)
             held["released"] = io.release_engine_dit(transformer)
+            # With sleep mode the engine DiT lives in vLLM's CuMem "weights" pool, which
+            # empty_cache does not return: give those segments back before the strict load.
+            held["pool_returned"] = om.return_released_pool_memory()
             get_torch_device().empty_cache()
-            return held["released"]
+            return {"released": held["released"], "pool_returned": held["pool_returned"], **_mem()}
 
-        _, failed = wk._gather(wk._run(release))
+        released, failed = wk._gather(wk._run(release))
         if failed:
             raise RuntimeError(f"rlk_h3i_install could not release the engine DiT on ranks {failed}; restart")
 
@@ -352,11 +368,14 @@ class RLKernelH3ImageOmniWorkerExtension(vLLMOmniColocateWorkerExtension):
             binding = _binding_class()(LoRADenoiser(model), strict.heads, wk.triton_sampler, mode="strict")
             held["binding"] = binding
             held["heads_sha256"] = strict.heads.artifact()["sha256"]
-            return {"allocated_gib": round(get_torch_device().memory_allocated(device) / 2**30, 2)}
+            return _mem()
 
-        results, failed = wk._gather(wk._run(load))
+        loaded, failed = wk._gather(wk._run(load))
         if failed:
-            raise RuntimeError(f"rlk_h3i_install failed on ranks {failed}; the engine DiT is released: restart")
+            raise RuntimeError(
+                f"rlk_h3i_install failed on ranks {failed}; the engine DiT is released: restart "
+                f"(after the release: {released})"
+            )
 
         def bind() -> dict[str, Any]:
             binding = held["binding"]
@@ -381,12 +400,16 @@ class RLKernelH3ImageOmniWorkerExtension(vLLMOmniColocateWorkerExtension):
             }
             get_torch_device().empty_cache()
             info = {k: v for k, v in self._rlk_h3i.items() if k != "binding"}
-            info["allocated_gib"] = round(get_torch_device().memory_allocated() / 2**30, 2)
+            info["pool_returned_bytes"] = held["pool_returned"]
+            info.update(_mem())
             return info
 
         results, failed = wk._gather(wk._run(bind))
         if failed:
             raise RuntimeError(f"rlk_h3i_install failed to bind on ranks {failed}; restart")
+        for info, rel, load in zip(results, released, loaded, strict=False):
+            if isinstance(info, dict):
+                info["after_release"], info["after_load"] = rel, load
         return results
 
     def rlk_h3i_load_lora(self, path: str, scale: float, version: int) -> list[dict[str, Any]]:
