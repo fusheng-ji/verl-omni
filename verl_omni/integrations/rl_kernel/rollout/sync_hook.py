@@ -42,6 +42,9 @@ MODE_ENV = "RL_KERNEL_H3_MODE"
 SYNC_DIR_ENV = "RL_KERNEL_H3_SYNC_DIR"
 RUN_ID_ENV = "RL_KERNEL_H3_SYNC_RUN_ID"
 RPC_TIMEOUT_ENV = "RL_KERNEL_H3_RPC_TIMEOUT"
+# PocketRL-style shared weights: "ipc" binds the rollout's LoRA to the actor's memory once (CUDA IPC,
+# same GPU) and checks the digests on every step; "ipc-trust" checks them at the bind only.
+SHARE_ENV = "RL_KERNEL_H3_LORA_SHARE"
 DEFAULT_SYNC_ROOT = "/dev/shm/rlk-h3-lora-sync"
 ENGINE_CONTRACT = "h3-grid-train-v1"
 EXTENSION_QUALNAME = "verl_omni.integrations.rl_kernel.rollout.worker_extension.RLKernelH3OmniWorkerExtension"
@@ -83,6 +86,13 @@ def use_rl_kernel_sync(engine: Any) -> bool:
         )
         _warned_unsupported = True
     return False
+
+
+def share_mode() -> str:
+    mode = os.environ.get(SHARE_ENV, "off")
+    if mode not in ("off", "ipc", "ipc-trust"):
+        raise RLKernelSyncError(f"{SHARE_ENV}={mode!r}: use off, ipc or ipc-trust")
+    return mode
 
 
 def sync_root() -> str:
@@ -133,6 +143,7 @@ class _SyncState:
     seq: int = 0
     extension_checked: bool = False
     bound: bool = False
+    shared: bool = False
 
 
 def _fail_all(stage: str, statuses: list[dict[str, Any]]) -> None:
@@ -219,7 +230,14 @@ def check_installed_digests(installed: list[Any], sent: list[dict[str, Any]], cp
         raise RLKernelSyncError(f"digest mismatch between CP group {cp_rank} and its rollout replica: {bad}")
 
 
-async def _drive_replica(worker: Any, state: _SyncState, source: str, scale: float, sent: list[dict]) -> None:
+async def _drive_replica(
+    worker: Any,
+    state: _SyncState,
+    source: str | None,
+    scale: float,
+    sent: list[dict],
+    shares: list[dict] | None = None,
+) -> None:
     """Step 2 on a ``tp_rank == 0`` actor rank: check, bind on first use, load, verify, stamp."""
 
     rollout = worker.rollout
@@ -267,7 +285,12 @@ async def _drive_replica(worker: Any, state: _SyncState, source: str, scale: flo
             raise RLKernelSyncError(f"rlk_h3_install did not succeed on every rollout TP rank: {report}")
         state.bound = True
         logger.info("RL-Kernel H3 binding installed on replica %s: %s", caps["cp_rank"], report[0])
-    installed = await rollout_rpc(rollout, "rlk_h3_load_lora", {"source": source, "scale": scale})
+    if shares is not None:
+        installed = await rollout_rpc(
+            rollout, "rlk_h3_share_lora", {"shares": shares, "scale": scale, "expected": sent}
+        )
+    else:
+        installed = await rollout_rpc(rollout, "rlk_h3_load_lora", {"source": source, "scale": scale})
     check_installed_digests(installed, sent, int(caps["cp_rank"]))
 
 
@@ -323,6 +346,45 @@ async def rl_kernel_h3_update_weights(
     version = f"v{state.seq:06d}-step{global_steps if global_steps is not None else 'none'}"
     state.seq += 1
     version_dir = os.path.join(state.run_dir, version)
+    mode = share_mode()
+    if mode != "off":
+        await _shared_sync(worker, state, engine, gather, mode, global_steps, timings)
+        version_dir = ""
+    else:
+        await _file_sync(worker, state, engine, gather, version_dir, global_steps, timings)
+    log_gpu_memory_usage("RL-Kernel H3 sync: after update_weights", logger=logger)
+
+    # Upstream sequencing after the update: offload the actor (if its engine offloads), then kv_cache.
+    worker._offload_actor_and_empty_cache(timings)
+    if worker.config.rollout.free_cache_engine:
+        t0 = time.perf_counter()
+        await rollout.resume(tags=["kv_cache"])
+        timings["resume_kv_cache"] = time.perf_counter() - t0
+    worker.base_sync_done = True
+    set_expandable_segments(True)
+    timings["total"] = time.perf_counter() - start
+    worker._rlk_h3_last_sync = {"version": version, "dir": version_dir, "timings": timings}
+    logger.info("RL-Kernel H3 LoRA sync %s (cp %s, tp %s): %s", version, cp_rank, tp_rank, timings)
+    if tp_rank == 0:  # wall times only (no device sync): the sync's own breakdown, every step
+        phases = " ".join(f"{name}={seconds:.3f}" for name, seconds in timings.items())
+        print(f"rlk_h3_sync_s mode={mode} cp{cp_rank} {version} {phases}", flush=True)
+
+
+async def _file_sync(
+    worker: Any,
+    state: _SyncState,
+    engine: Any,
+    gather: AllGather,
+    version_dir: str,
+    global_steps: int | None,
+    timings: dict[str, float],
+) -> None:
+    """The stock R/R sync: files in ``version_dir``, loaded by the rollout."""
+
+    rollout = worker.rollout
+    caps = state.caps
+    tp = int(caps["tp"])
+    cp_rank, tp_rank = int(caps["cp_rank"]), int(caps["tp_rank"])
     error, sent_entry = None, None
     try:
         os.makedirs(version_dir, exist_ok=True)
@@ -368,22 +430,75 @@ async def rl_kernel_h3_update_weights(
     _fail_all("rollout load", gather({"rank": (cp_rank, tp_rank), "error": error}))
     if cp_rank == 0 and tp_rank == 0:
         _prune_versions(state.run_dir, keep=version_dir)
-    log_gpu_memory_usage("RL-Kernel H3 sync: after update_weights", logger=logger)
 
-    # Upstream sequencing after the update: offload the actor (if its engine offloads), then kv_cache.
-    worker._offload_actor_and_empty_cache(timings)
-    if worker.config.rollout.free_cache_engine:
+
+async def _shared_sync(
+    worker: Any,
+    state: _SyncState,
+    engine: Any,
+    gather: AllGather,
+    mode: str,
+    global_steps: int | None,
+    timings: dict[str, float],
+) -> None:
+    """PocketRL-style: the rollout's LoRA is the actor's memory (bound once over CUDA IPC); per step
+    only the digests are compared (``mode == "ipc"``) or nothing moves (``"ipc-trust"``)."""
+
+    rollout = worker.rollout
+    caps = state.caps
+    tp = int(caps["tp"])
+    cp_rank, tp_rank = int(caps["cp_rank"]), int(caps["tp_rank"])
+    first = not state.shared
+    check = first or mode == "ipc"
+    error, entry = None, None
+    try:
         t0 = time.perf_counter()
-        await rollout.resume(tags=["kv_cache"])
-        timings["resume_kv_cache"] = time.perf_counter() - t0
-    worker.base_sync_done = True
-    set_expandable_segments(True)
-    timings["total"] = time.perf_counter() - start
-    worker._rlk_h3_last_sync = {"version": version, "dir": version_dir, "timings": timings}
-    logger.info("RL-Kernel H3 LoRA sync %s (cp %s, tp %s): %s", version, cp_rank, tp_rank, timings)
-    if os.environ.get("RL_KERNEL_H3_PHASE_TIMES") == "1" and tp_rank == 0:  # with the engine's phase times
-        phases = " ".join(f"{name}={seconds:.3f}" for name, seconds in timings.items())
-        print(f"rlk_h3_phase_s sync cp{cp_rank} {version} {phases}", flush=True)
+        if first:
+            out = engine.rl_kernel_share_lora()
+            entry = {
+                "scale": float(out["scale"]),
+                "digests": dict(out["digests"]),
+                "share": {k: out[k] for k in ("tp", "tp_rank", "scale", "device_uuid", "handles", "layout")},
+            }
+        elif check:
+            out = engine.rl_kernel_lora_digests()
+            entry = {"scale": float(out["scale"]), "digests": dict(out["digests"])}
+        else:
+            engine._exported_version = engine._lora_version
+            entry = {"scale": float(caps.get("lora_scale", 0.0))}
+        timings["export"] = time.perf_counter() - t0
+    except Exception as e:
+        error = f"{type(e).__name__}: {e}"
+    if check:
+        exported = gather({"rank": (cp_rank, tp_rank), "error": error, **(entry or {})})
+        _fail_all("share export", exported)
+        by_rank = {tuple(e["rank"]): e for e in exported}
+        if len({e["scale"] for e in exported}) != 1:
+            raise RLKernelSyncError(f"actor ranks share different LoRA scales: {sorted({e['scale'] for e in exported})}")
+    else:
+        _fail_all("share export", gather({"rank": (cp_rank, tp_rank), "error": error}))
+
+    error = None
+    if tp_rank == 0:
+        try:
+            t0 = time.perf_counter()
+            if first:
+                sent = [by_rank[(cp_rank, t)]["digests"] for t in range(tp)]
+                shares = [by_rank[(cp_rank, t)]["share"] for t in range(tp)]
+                await _drive_replica(worker, state, None, by_rank[(cp_rank, 0)]["scale"], sent, shares=shares)
+            elif check:
+                sent = [by_rank[(cp_rank, t)]["digests"] for t in range(tp)]
+                installed = await rollout_rpc(rollout, "rlk_h3_lora_digests")
+                check_installed_digests(installed, sent, cp_rank)
+            if rollout._ensure_server_handle():
+                await rollout.server_handle.clear_kv_cache.remote()
+                if global_steps is not None:
+                    await rollout.server_handle.set_global_steps.remote(global_steps)
+            timings["rollout_load"] = time.perf_counter() - t0
+        except Exception as e:
+            error = f"{type(e).__name__}: {e}"
+    _fail_all("shared rollout load", gather({"rank": (cp_rank, tp_rank), "error": error}))
+    state.shared = True
 
 
 def _prune_versions(run_dir: str, *, keep: str) -> None:

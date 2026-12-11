@@ -787,6 +787,24 @@ class RLKernelH3Engine(BaseEngine):
             "lora_version": self._lora_version,
         }
 
+    def rl_kernel_share_lora(self) -> dict[str, Any]:
+        """PocketRL-style shared LoRA: CUDA IPC handles of this rank's LoRA for the rollout worker on
+        the same GPU (``H3GridActor.share_lora``), with this version's digests; marks this LoRA
+        version as the rollout's, as ``rl_kernel_export_lora`` does."""
+        if self.rollout_tp != self.tp:
+            raise ValueError(f"shared LoRA needs rollout_tp == tp ({self.rollout_tp} != {self.tp})")
+        share = dict(self.actor.share_lora())
+        share["digests"] = self.actor.digests()
+        self._exported_version = self._lora_version
+        return share
+
+    def rl_kernel_lora_digests(self) -> dict[str, Any]:
+        """This rank's LoRA digests; a shared rollout reads this same memory, so this marks the
+        version as the rollout's."""
+        digests = self.actor.digests()
+        self._exported_version = self._lora_version
+        return {"digests": digests, "scale": float(self.actor.scale)}
+
     def rl_kernel_readback(self) -> dict[str, Any]:
         """What this engine runs, for the per-step evidence."""
         import verl_omni.pipelines.minimax_h3_flow_grpo.diffusers_training_adapter as actor_adapter
