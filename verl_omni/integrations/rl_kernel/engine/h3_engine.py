@@ -394,11 +394,54 @@ class RLKernelH3Engine(BaseEngine):
     def disable_adapter(self):
         raise NotImplementedError("rl_kernel_h3 engine has no reference policy (disable_adapter)")
 
-    def get_per_tensor_param(self, **kwargs):
-        raise NotImplementedError(
-            "rl_kernel_h3 engine does not export full LoRA tensors; the R/R sync hook calls "
-            "rl_kernel_export_lora(directory) and loads the shards on the rollout (FORK-INTERFACE.md)"
-        )
+    def get_per_tensor_param(self, base_sync_done: bool = True, adapter_name: Optional[str] = None, **kwargs):
+        """G7 R/P arm only (``RL_KERNEL_H3_ARM=rp``): the whole LoRA in peft's Diffusers names for the stock
+        rollout's adapter sync, plus the peft config. Collective over all actor ranks: every rank exports
+        its shards (``rl_kernel_export_lora``, which marks this LoRA version as the rollout's) and rebuilds
+        the whole LoRA from its replica's files (``mixed.peft_tensors_from_grid_files``, checked by
+        re-cutting). Adapter tensors only: the stock rollout keeps the base weights it loaded.
+
+        The R/R arm never calls this: its sync hook loads the shards on the rollout binding."""
+        from verl_omni.integrations.rl_kernel import mixed
+        from verl_omni.integrations.rl_kernel.rollout import sync_hook
+        from verl_omni.integrations.rl_kernel.rollout.transition import require_strict_transition
+
+        if mixed.arm() != "rp":
+            raise NotImplementedError(
+                "rl_kernel_h3 engine does not export full LoRA tensors; the R/R sync hook calls "
+                "rl_kernel_export_lora(directory) and loads the shards on the rollout (FORK-INTERFACE.md)"
+            )
+        if not base_sync_done:
+            raise NotImplementedError("rl_kernel_h3 engine exports adapter tensors only (R/P: base_sync_done=True)")
+        if self.rollout_tp != self.tp:
+            raise NotImplementedError("the R/P sync runs rollout replicas of the actor's TP size")
+        require_strict_transition()  # this actor process replays through RL-Kernel's transition (R/P)
+        seq = getattr(self, "_rp_sync_seq", 0)
+        self._rp_sync_seq = seq + 1
+        run_dir = os.path.join(sync_hook.sync_root(), sync_hook.run_id() + "-rp")
+        version_dir = os.path.join(run_dir, f"v{seq:06d}")
+        os.makedirs(version_dir, exist_ok=True)
+        out = self.rl_kernel_export_lora(version_dir)  # the export gathers every rank's status: files exist
+        folder = os.path.dirname(out["path"])
+        error, tensors = None, {}
+        try:
+            states = [torch.load(os.path.join(folder, f"rank{r}.pt"), weights_only=True) for r in range(self.tp)]
+            tensors = mixed.peft_tensors_from_grid_files(states)
+        except Exception as exc:  # reported to every rank, then raised there
+            error = f"{type(exc).__name__}: {exc}"
+        statuses = [error]
+        if dist.is_available() and dist.is_initialized():
+            statuses = [None] * dist.get_world_size()
+            dist.all_gather_object(statuses, error)
+        failed = {rank: e for rank, e in enumerate(statuses) if e}
+        if failed:
+            raise RuntimeError(f"R/P LoRA rebuild failed on ranks {failed}")
+        if self.rank == 0:
+            for name in os.listdir(run_dir):
+                path = os.path.join(run_dir, name)
+                if name.startswith("v") and os.path.abspath(path) != os.path.abspath(version_dir):
+                    shutil.rmtree(path, ignore_errors=True)
+        return iter(tensors.items()), self.get_lora_peft_config(adapter_name=adapter_name or "default")
 
     def get_lora_peft_config(self, adapter_name: str = "default") -> dict[str, Any]:
         """Collective-free LoRA metadata (peft ``LoraConfig`` dict) of the trained adapter."""

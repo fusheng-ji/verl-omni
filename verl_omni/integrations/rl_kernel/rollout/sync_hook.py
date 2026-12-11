@@ -68,11 +68,22 @@ _warned_unsupported = False
 
 
 def use_rl_kernel_sync(engine: Any) -> bool:
-    """Strict mode and an engine with the RL-Kernel export: the gate of the hook."""
+    """Strict mode and an engine with the RL-Kernel export: the gate of the hook.
+
+    G7 mixed arms (``RL_KERNEL_H3_ARM``, ``mixed.py``): ``rp`` (grid actor, stock rollout) takes the
+    stock adapter sync; ``pr`` (stock FSDP actor, RL-Kernel rollout) takes this hook through
+    :class:`~verl_omni.integrations.rl_kernel.mixed.PeftShardExporter`.
+    """
 
     global _warned_unsupported
     if not strict_mode():
         return False
+    from verl_omni.integrations.rl_kernel import mixed
+
+    if mixed.arm() == "rp":
+        return False
+    if mixed.arm() == "pr":
+        return True
     if engine_supports_rl_kernel_sync(engine):
         return True
     if not _warned_unsupported:
@@ -142,7 +153,9 @@ def _fail_all(stage: str, statuses: list[dict[str, Any]]) -> None:
 
 
 def _check_caps(caps: dict[str, Any], rollout: Any, rollout_tp: int) -> None:
-    if caps.get("contract") != ENGINE_CONTRACT:
+    from verl_omni.integrations.rl_kernel.mixed import PEFT_CONTRACT
+
+    if caps.get("contract") not in (ENGINE_CONTRACT, PEFT_CONTRACT):
         raise RLKernelSyncError(f"engine contract {caps.get('contract')!r} != {ENGINE_CONTRACT!r}")
     for key in ("tp", "cp", "tp_rank", "cp_rank", "transformer_dir", "strict_boundaries"):
         if key not in caps:
@@ -279,10 +292,18 @@ async def rl_kernel_h3_update_weights(
     from verl.utils.device import set_expandable_segments
     from verl.utils.profiler import log_gpu_memory_usage
 
-    from verl_omni.integrations.rl_kernel.rollout.transition import require_strict_transition
+    from verl_omni.integrations.rl_kernel import mixed
+    from verl_omni.integrations.rl_kernel.rollout.transition import (
+        installed_transition_contract,
+        require_strict_transition,
+    )
 
     gather = all_gather or default_all_gather
+    stock_actor = mixed.arm() == "pr"
     engine = worker.actor.engine
+    if stock_actor:  # G7 P/R: the stock FSDP actor's peft LoRA, cut into the binding's shard files
+        engine = getattr(worker, "_rlk_h3_peft_exporter", None) or mixed.PeftShardExporter(worker)
+        worker._rlk_h3_peft_exporter = engine
     rollout = worker.rollout
     timings: dict[str, float] = {}
     start = time.perf_counter()
@@ -299,7 +320,12 @@ async def rl_kernel_h3_update_weights(
             state = _SyncState(caps=caps, run_dir=os.path.join(sync_root(), run_id()))
             setattr(worker, _STATE_ATTR, state)
         rank_id = (int(state.caps["cp_rank"]), int(state.caps["tp_rank"]))
-        require_strict_transition()  # the actor process: before the first replay (old-log-prob pass)
+        if stock_actor:  # P/R: the stock actor keeps upstream's transition (fail closed otherwise)
+            readback = installed_transition_contract()
+            if readback is not None:
+                raise RLKernelSyncError(f"P/R arm: the stock actor runs transition {readback!r}, not upstream's")
+        else:
+            require_strict_transition()  # the actor process: before the first replay (old-log-prob pass)
     except Exception as e:
         error = f"{type(e).__name__}: {e}"
     statuses = gather({"rank": rank_id, "error": error})
@@ -336,6 +362,10 @@ async def rl_kernel_h3_update_weights(
         if "lora_scale" in caps and float(caps["lora_scale"]) != scale:
             raise RLKernelSyncError(f"export scale {scale} != capabilities lora_scale {caps['lora_scale']}")
         sent_entry = {"source": source, "scale": scale, "digests": dict(out["digests"])}
+        if stock_actor and state.seq == 1:
+            logger.info(
+                "P/R arm: stock actor LoRA dtypes %s, rounded to bfloat16 for the binding", out.get("source_dtypes")
+            )
     except Exception as e:
         error = f"{type(e).__name__}: {e}"
     exported = gather({"rank": (cp_rank, tp_rank), "error": error, **(sent_entry or {})})

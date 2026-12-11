@@ -1214,6 +1214,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
             if _rlk_sync.use_rl_kernel_sync(self.actor.engine):
                 return await _rlk_sync.rl_kernel_h3_update_weights(self, global_steps)
+            # G7 R/P (RL_KERNEL_H3_ARM=rp): the grid actor feeds the stock rollout through the stock adapter
+            # sync. The rollout loaded the same frozen base (load_format=safetensors) and keeps it across its
+            # level-1 sleeps, and the grid exports adapter tensors only: skip the first base-weight sync.
+            from verl_omni.integrations.rl_kernel import mixed as _rlk_mixed
+
+            if _rlk_mixed.arm() == "rp":
+                self.base_sync_done = True
 
         # Per-component wall-clock timings (seconds) for monitoring.
         timings: dict[str, float] = {}
