@@ -170,7 +170,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     +ray_kwargs.ray_init.runtime_env.env_vars.RL_KERNEL_H3_SYNC_DIR=$RL_KERNEL_H3_SYNC_DIR \
     +ray_kwargs.ray_init.runtime_env.env_vars.RL_KERNEL_H3_PR_ATTENTION=$RL_KERNEL_H3_PR_ATTENTION \
     +ray_kwargs.ray_init.runtime_env.env_vars.RL_KERNEL_H3_PR_LORA_GEMM=$RL_KERNEL_H3_PR_LORA_GEMM \
-    +ray_kwargs.ray_init.runtime_env.env_vars.RL_KERNEL_H3_PR_STRICT_BOUNDARIES=$RL_KERNEL_H3_PR_STRICT_BOUNDARIES \
+    +ray_kwargs.ray_init.runtime_env.env_vars.RL_KERNEL_H3_PR_STRICT_BOUNDARIES="'$RL_KERNEL_H3_PR_STRICT_BOUNDARIES'" \
     reward.num_workers=$REWARD_NUM_WORKERS \
     reward.reward_model.enable=False \
     reward.custom_reward_function.path=pkg://verl_omni.reward_loop.reward_manager.multi \
