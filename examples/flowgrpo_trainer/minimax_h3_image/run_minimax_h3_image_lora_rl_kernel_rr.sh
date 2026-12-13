@@ -42,8 +42,10 @@ ROLLOUT_TP=${ROLLOUT_TP:-2}
 # The grid's attention (fa4 or h3_full) and LoRA products (ieee or fast); the rollout runs the same.
 RLK_ATTENTION=${RLK_ATTENTION:-fa4}
 RLK_LORA_GEMM=${RLK_LORA_GEMM:-ieee}
-if ! [[ "$NUM_DEVICES" =~ ^[1-9][0-9]*$ && "$ROLLOUT_TP" =~ ^[1-9][0-9]*$ ]] || (( NUM_DEVICES % ROLLOUT_TP != 0 )); then
-    echo "NUM_DEVICES and ROLLOUT_TP must be positive integers, NUM_DEVICES divisible by ROLLOUT_TP." >&2
+# Requests of one prompt layout per actor grid pass (the 4 samples of a prompt): 1 for one per pass.
+RLK_ROW_BATCH=${RLK_ROW_BATCH:-4}
+if ! [[ "$NUM_DEVICES" =~ ^[1-9][0-9]*$ && "$ROLLOUT_TP" =~ ^[1-9][0-9]*$ && "$RLK_ROW_BATCH" =~ ^[1-9][0-9]*$ ]] || (( NUM_DEVICES % ROLLOUT_TP != 0 )); then
+    echo "NUM_DEVICES, ROLLOUT_TP and RLK_ROW_BATCH must be positive integers, NUM_DEVICES divisible by ROLLOUT_TP." >&2
     exit 1
 fi
 rlk_extension=verl_omni.integrations.rl_kernel_h3_image.rollout.RLKernelH3ImageOmniWorkerExtension
@@ -73,6 +75,7 @@ python -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.actor.strategy=rl_kernel_h3_image \
     "actor_rollout_ref.actor.rl_kernel_h3_image.attention=$RLK_ATTENTION" \
     "actor_rollout_ref.actor.rl_kernel_h3_image.lora_gemm=$RLK_LORA_GEMM" \
+    "actor_rollout_ref.actor.rl_kernel_h3_image.row_batch=$RLK_ROW_BATCH" \
     actor_rollout_ref.actor.optim.lr=1e-4 \
     actor_rollout_ref.actor.ppo_mini_batch_size=4 \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \

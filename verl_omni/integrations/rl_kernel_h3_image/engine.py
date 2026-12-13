@@ -204,7 +204,7 @@ class RLKernelH3ImageEngine(BaseEngine):
             1,
             attention=cfg.attention,
             cp_mode="ulysses",
-            max_size_bytes=hp.collective_bytes(1, [cfg.max_rows]),
+            max_size_bytes=hp.collective_bytes(1, [cfg.max_rows * cfg.row_batch]),
             lora_gemm=cfg.lora_gemm,
         )
         if self.grid.tp_rank != self.rank:
@@ -414,6 +414,88 @@ class RLKernelH3ImageEngine(BaseEngine):
         else:
             acc.add_(g)
 
+    def _layout_key(self, micro_batch: TensorDict) -> tuple:
+        """The cache key of a micro-batch's packed layout (prompt token tags, latent grid)."""
+        from verl_omni.pipelines.minimax_h3_image_flow_grpo.common import parse_image_latent_meta
+
+        embeds = micro_batch["prompt_embeds"]
+        mask = micro_batch.get("prompt_embeds_mask", None)
+        if isinstance(embeds, torch.Tensor) and embeds.is_nested:
+            embeds, mask = self._unpad_nested_embeds(embeds, mask)
+        length = int(mask[0].sum()) if mask is not None else int(embeds.shape[1])
+        tags = tuple(int(t) for t in micro_batch["prompt_token_tags"][0, :length].tolist())
+        _, height, width = parse_image_latent_meta(micro_batch["latent_meta"])
+        return tags, int(height), int(width)
+
+    def _row_groups(self, micro_batches: list) -> list[list[int]]:
+        """Micro-batch indices grouped by layout (first appearance order), at most ``row_batch`` each."""
+        by_key: dict[tuple, list[int]] = {}
+        for i, micro_batch in enumerate(micro_batches):
+            by_key.setdefault(self._layout_key(micro_batch), []).append(i)
+        size = int(self.engine_config.row_batch)
+        return [members[j : j + size] for members in by_key.values() for j in range(0, len(members), size)]
+
+    def forward_step_group(self, group: list, loss_function, forward_only: bool, step: int, digests: bool):
+        """One (group of same-layout micro-batches, SDE step) pass through the grid
+        (``forward_batch``): every request's transition and loss as in :meth:`forward_step`, one
+        backward of their sum. Returns ``[(output, digests)]`` in the group's order."""
+        from rl_engine.integrations.engines.rollout.vllm import h3_omni_model as om
+        from rl_engine.validation.models import h3_image_parallel as hp
+
+        prepared = [self._step_inputs(micro_batch, step) for micro_batch in group]
+        training = hp.GridTraining(
+            lora=self._held,
+            grad_sink=None if forward_only else self._sink,
+            checkpoint_blocks=bool(self.model_config.enable_gradient_checkpointing) and not forward_only,
+        )
+        algo = self.model_config.algo
+        results = []
+        with torch.set_grad_enabled(not forward_only), om.torch_default_sdpa():
+            velocities = self.model.forward_batch([inputs for inputs, _ in prepared], training=training)
+            total = None
+            for micro_batch, (inputs, head), velocity in zip(group, prepared, velocities, strict=True):
+                _, log_prob, mean, std, sqrt_dt = common.strict_sample_h3_transition(
+                    self.scheduler,
+                    inputs.image_rows,
+                    velocity,
+                    head,
+                    noise_level=algo.noise_level,
+                    sde_type=algo.sde_type,
+                    prev_sample=micro_batch["all_latents"][:, step + 1],
+                )
+                model_output = {"log_probs": log_prob, "prev_sample_mean": mean, "std_dev_t": std, "sqrt_dt": sqrt_dt}
+                if loss_function is not None:
+                    loss, metrics = loss_function(
+                        model_output=model_output, data=self._loss_data(micro_batch, step), dp_group=None
+                    )
+                else:
+                    assert forward_only, "forward_only must be True when loss_function is None"
+                    loss, metrics = torch.tensor(1.0, device=self._device), {}
+                total = loss if total is None else total + loss
+                found = None
+                if digests:
+                    found = (
+                        common.exact_digest(inputs.image_rows[0]),
+                        common.exact_digest(velocity[0]),
+                        common.exact_digest(mean[0]),
+                    )
+                results.append((loss, model_output, metrics, found))
+            if not forward_only:
+                total.backward()
+        return [
+            (
+                {
+                    "model_output": {
+                        k: v.detach() if isinstance(v, torch.Tensor) else v for k, v in model_output.items()
+                    },
+                    "loss": float(loss.detach().item()),
+                    "metrics": metrics,
+                },
+                found,
+            )
+            for loss, model_output, metrics, found in results
+        ]
+
     def forward_step(self, micro_batch: TensorDict, loss_function, forward_only: bool, step: int, digests: bool):
         """One (micro-batch, SDE step) pass; in training also the backward (the loss returned is detached)."""
         from rl_engine.integrations.engines.rollout.vllm import h3_omni_model as om
@@ -479,7 +561,20 @@ class RLKernelH3ImageEngine(BaseEngine):
         # the LoRA; the old-log-prob pass always does (the R/R gate).
         compare = has_digests and (forward_only or self._lora_version == self._exported_version)
         mismatches = dict.fromkeys(fields, 0)
-        output_lst = []
+        if int(self.engine_config.row_batch) > 1:
+            output_lst = self._grouped_passes(
+                micro_batches,
+                loss_function,
+                forward_only,
+                num_timesteps,
+                gradient_accumulation_steps,
+                compare,
+                return_model_output,
+                mismatches,
+            )
+            micro_batches = []  # consumed
+        else:
+            output_lst = []
         for micro_batch in micro_batches:
             if len(micro_batch) != 1:
                 raise ValueError(f"rl_kernel_h3_image engine needs micro-batches of 1, got {len(micro_batch)}")
@@ -502,7 +597,7 @@ class RLKernelH3ImageEngine(BaseEngine):
         out = self.postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
         if has_digests:
             tag = common.METRIC_PREFIX if forward_only else common.METRIC_PREFIX + "train_"
-            passes = len(micro_batches) * num_timesteps
+            passes = len(output_lst) * num_timesteps
             if compare:
                 out["metrics"][tag + "input_mismatch"] = mismatches[common.INPUT_DIGEST_FIELD]
                 out["metrics"][tag + "velocity_mismatch"] = mismatches[common.VELOCITY_DIGEST_FIELD]
@@ -515,6 +610,45 @@ class RLKernelH3ImageEngine(BaseEngine):
             else:
                 out["metrics"][tag + "digests_skipped"] = passes
         return out
+
+    def _grouped_passes(
+        self,
+        micro_batches: list,
+        loss_function,
+        forward_only: bool,
+        num_timesteps: int,
+        gradient_accumulation_steps: int,
+        compare: bool,
+        return_model_output: bool,
+        mismatches: dict,
+    ) -> list[dict]:
+        """``row_batch > 1``: each layout group runs every SDE step in one grid pass; the
+        per-micro-batch outputs come back in the micro-batches' order (as the loop builds them)."""
+        moved = []
+        for micro_batch in micro_batches:
+            if len(micro_batch) != 1:
+                raise ValueError(f"rl_kernel_h3_image engine needs micro-batches of 1, got {len(micro_batch)}")
+            micro_batch = micro_batch.to(self._device)
+            tu.assign_non_tensor(micro_batch, gradient_accumulation_steps=gradient_accumulation_steps)
+            moved.append(micro_batch)
+        fields = common.DIGEST_FIELDS
+        output_lst: list[dict] = [{"model_output": [], "loss": [], "metrics": []} for _ in moved]
+        for members in self._row_groups(moved):
+            for step in range(num_timesteps):
+                group = [moved[i] for i in members]
+                for i, (meta_info, found) in zip(
+                    members,
+                    self.forward_step_group(group, loss_function, forward_only, step, compare),
+                    strict=True,
+                ):
+                    if compare:
+                        for f, digest in zip(fields, found, strict=True):
+                            mismatches[f] += common.count_mismatches(moved[i][f][0, step], digest)
+                    if not forward_only and not return_model_output:
+                        meta_info.pop("model_output", None)
+                    for key, val in meta_info.items():
+                        output_lst[i][key].append(val)
+        return output_lst
 
     # --- optimizer ----------------------------------------------------------------------------
 

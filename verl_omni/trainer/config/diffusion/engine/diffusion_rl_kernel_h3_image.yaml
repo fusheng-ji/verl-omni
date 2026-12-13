@@ -26,6 +26,10 @@ max_rows: 4096
 # Seed of RL-Kernel's own LoRA A draw (B = 0); not peft's RNG stream.
 lora_seed: 0
 
+# Requests of one prompt layout per grid pass (1: one per pass). Velocity bytes unchanged; LoRA gradients
+# sum the group's rows in one reduction.
+row_batch: 1
+
 # Fail a replay whose batch lacks the rollout's rlk_h3i_* digest fields.
 require_rollout_digests: true
 

@@ -198,6 +198,11 @@ def make_sharded_parallel(strict, grid, shards, adaln_host):
 
         __call__ = forward
 
+        def _block_shards(self, index):
+            # hp.ParallelImageTransformer.forward_batch (RL-Kernel feat/h3-image-grid-batch) reads the
+            # block's weight shards through this hook: the stored ones
+            return self.shards[index]
+
         def _train_forward(self, inputs, training, trace):
             # hp.ParallelImageTransformer._train_forward (RL-Kernel 251c3f79c) with shards=.
             grid, sp, strict_ = self.grid, self.sp, self.strict

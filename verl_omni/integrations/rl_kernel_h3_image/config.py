@@ -49,6 +49,12 @@ class RLKernelH3ImageEngineConfig(EngineConfig):
 
     # Seed of RL-Kernel's own LoRA A draw (B = 0); not peft's RNG stream.
     lora_seed: int = 0
+    # Requests of one prompt layout per grid pass (ParallelImageTransformer.forward_batch, RL-Kernel
+    # feat/h3-image-grid-batch): the micro-batches of a mini-batch that share a prompt layout run each SDE
+    # step together, up to this many. Each request's velocity keeps its own bytes (the R/R gate is
+    # unchanged); a LoRA gradient sums the group's rows in one reduction (other bytes than 1). 1: one
+    # request per pass.
+    row_batch: int = 1
 
     # Fail a replay pass whose batch lacks the rollout's rlk_h3i_* digest fields (R/R gate input).
     require_rollout_digests: bool = True
@@ -68,6 +74,8 @@ class RLKernelH3ImageEngineConfig(EngineConfig):
             raise ValueError(f"Invalid lora_gemm: {self.lora_gemm}. Must be one of ['fast', 'ieee']")
         if self.max_rows <= 0:
             raise ValueError(f"Invalid max_rows: {self.max_rows}")
+        if self.row_batch < 1:
+            raise ValueError(f"Invalid row_batch: {self.row_batch}. Must be >= 1")
         if self.param_offload or self.optimizer_offload:
             raise ValueError("rl_kernel_h3_image engine does not support param_offload or optimizer_offload")
 
