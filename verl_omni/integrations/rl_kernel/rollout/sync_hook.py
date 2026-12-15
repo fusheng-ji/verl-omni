@@ -45,6 +45,10 @@ RPC_TIMEOUT_ENV = "RL_KERNEL_H3_RPC_TIMEOUT"
 # PocketRL-style shared weights: "ipc" binds the rollout's LoRA to the actor's memory once (CUDA IPC,
 # same GPU) and checks the digests on every step; "ipc-trust" checks them at the bind only.
 SHARE_ENV = "RL_KERNEL_H3_LORA_SHARE"
+# "ipc": the rollout's bound DiT runs on the actor's base weights (CUDA IPC, bound once at the first
+# shared sync) instead of its own copy; needs a shared LoRA. "ipc" LoRA mode also checks the base
+# checksum on every step.
+BASE_SHARE_ENV = "RL_KERNEL_H3_BASE_SHARE"
 DEFAULT_SYNC_ROOT = "/dev/shm/rlk-h3-lora-sync"
 ENGINE_CONTRACT = "h3-grid-train-v1"
 EXTENSION_QUALNAME = "verl_omni.integrations.rl_kernel.rollout.worker_extension.RLKernelH3OmniWorkerExtension"
@@ -93,6 +97,13 @@ def share_mode() -> str:
     if mode not in ("off", "ipc", "ipc-trust"):
         raise RLKernelSyncError(f"{SHARE_ENV}={mode!r}: use off, ipc or ipc-trust")
     return mode
+
+
+def base_share() -> bool:
+    mode = os.environ.get(BASE_SHARE_ENV, "off")
+    if mode not in ("off", "ipc"):
+        raise RLKernelSyncError(f"{BASE_SHARE_ENV}={mode!r}: use off or ipc")
+    return mode == "ipc"
 
 
 def sync_root() -> str:
@@ -144,6 +155,7 @@ class _SyncState:
     extension_checked: bool = False
     bound: bool = False
     shared: bool = False
+    base_checksum: int | None = None
 
 
 def _fail_all(stage: str, statuses: list[dict[str, Any]]) -> None:
@@ -237,6 +249,7 @@ async def _drive_replica(
     scale: float,
     sent: list[dict],
     shares: list[dict] | None = None,
+    bases: list[dict] | None = None,
 ) -> None:
     """Step 2 on a ``tp_rank == 0`` actor rank: check, bind on first use, load, verify, stamp."""
 
@@ -267,6 +280,8 @@ async def _drive_replica(
             raise RLKernelSyncError(f"H3 binding installed on some rollout TP ranks only: {bound}")
         state.bound = all(bound)
         state.extension_checked = True
+    if bases is not None and state.bound:
+        raise RLKernelSyncError("a shared base needs an unbound replica: the binding already holds its own copy")
     if not state.bound:
         report = await rollout_rpc(
             rollout,
@@ -279,6 +294,7 @@ async def _drive_replica(
                 # the actor's LoRA products (older actors report none: ieee, the only one they had)
                 "lora_gemm": str(caps.get("lora_gemm", "ieee")),
                 "release_weights": True,
+                **({"shared_base": bases} if bases is not None else {}),
             },
         )
         if len(report) != tp or not all(isinstance(r, dict) and r.get("contract") for r in report):
@@ -347,6 +363,8 @@ async def rl_kernel_h3_update_weights(
     state.seq += 1
     version_dir = os.path.join(state.run_dir, version)
     mode = share_mode()
+    if base_share() and mode == "off":
+        raise RLKernelSyncError(f"{BASE_SHARE_ENV}=ipc needs {SHARE_ENV}=ipc or ipc-trust")
     if mode != "off":
         await _shared_sync(worker, state, engine, gather, mode, global_steps, timings)
         version_dir = ""
@@ -367,7 +385,7 @@ async def rl_kernel_h3_update_weights(
     logger.info("RL-Kernel H3 LoRA sync %s (cp %s, tp %s): %s", version, cp_rank, tp_rank, timings)
     if tp_rank == 0:  # wall times only (no device sync): the sync's own breakdown, every step
         phases = " ".join(f"{name}={seconds:.3f}" for name, seconds in timings.items())
-        print(f"rlk_h3_sync_s mode={mode} cp{cp_rank} {version} {phases}", flush=True)
+        print(f"rlk_h3_sync_s mode={mode}{'+base' if base_share() else ''} cp{cp_rank} {version} {phases}", flush=True)
 
 
 async def _file_sync(
@@ -450,6 +468,7 @@ async def _shared_sync(
     cp_rank, tp_rank = int(caps["cp_rank"]), int(caps["tp_rank"])
     first = not state.shared
     check = first or mode == "ipc"
+    base = base_share()
     error, entry = None, None
     try:
         t0 = time.perf_counter()
@@ -460,9 +479,16 @@ async def _shared_sync(
                 "digests": dict(out["digests"]),
                 "share": {k: out[k] for k in ("tp", "tp_rank", "scale", "device_uuid", "handles", "layout")},
             }
+            if base:
+                entry["base"] = engine.rl_kernel_share_base()
+                state.base_checksum = int(entry["base"]["checksum"])
         elif check:
             out = engine.rl_kernel_lora_digests()
             entry = {"scale": float(out["scale"]), "digests": dict(out["digests"])}
+            if base:
+                got = engine.rl_kernel_base_checksum()
+                if got != state.base_checksum:
+                    raise RLKernelSyncError(f"shared base checksum {got} != {state.base_checksum} at the share")
         else:
             engine._exported_version = engine._lora_version
             entry = {"scale": float(caps.get("lora_scale", 0.0))}
@@ -474,7 +500,9 @@ async def _shared_sync(
         _fail_all("share export", exported)
         by_rank = {tuple(e["rank"]): e for e in exported}
         if len({e["scale"] for e in exported}) != 1:
-            raise RLKernelSyncError(f"actor ranks share different LoRA scales: {sorted({e['scale'] for e in exported})}")
+            raise RLKernelSyncError(
+                f"actor ranks share different LoRA scales: {sorted({e['scale'] for e in exported})}"
+            )
     else:
         _fail_all("share export", gather({"rank": (cp_rank, tp_rank), "error": error}))
 
@@ -485,7 +513,10 @@ async def _shared_sync(
             if first:
                 sent = [by_rank[(cp_rank, t)]["digests"] for t in range(tp)]
                 shares = [by_rank[(cp_rank, t)]["share"] for t in range(tp)]
-                await _drive_replica(worker, state, None, by_rank[(cp_rank, 0)]["scale"], sent, shares=shares)
+                bases = [by_rank[(cp_rank, t)]["base"] for t in range(tp)] if base else None
+                await _drive_replica(
+                    worker, state, None, by_rank[(cp_rank, 0)]["scale"], sent, shares=shares, bases=bases
+                )
             elif check:
                 sent = [by_rank[(cp_rank, t)]["digests"] for t in range(tp)]
                 installed = await rollout_rpc(rollout, "rlk_h3_lora_digests")

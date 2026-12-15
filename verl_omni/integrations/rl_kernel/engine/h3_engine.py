@@ -798,6 +798,16 @@ class RLKernelH3Engine(BaseEngine):
         self._exported_version = self._lora_version
         return share
 
+    def rl_kernel_share_base(self) -> dict[str, Any]:
+        """CUDA IPC handles of this rank's frozen base weights for the rollout worker on the same GPU
+        (``H3GridActor.share_base``), with their checksum."""
+        if self.rollout_tp != self.tp:
+            raise ValueError(f"shared base needs rollout_tp == tp ({self.rollout_tp} != {self.tp})")
+        return dict(self.actor.share_base())
+
+    def rl_kernel_base_checksum(self) -> int:
+        return int(self.actor.base_checksum())
+
     def rl_kernel_lora_digests(self) -> dict[str, Any]:
         """This rank's LoRA digests; a shared rollout reads this same memory, so this marks the
         version as the rollout's."""
